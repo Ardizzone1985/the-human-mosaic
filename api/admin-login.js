@@ -459,7 +459,6 @@ export default async function handler(req, res) {
         message: "Preview only: no slots created or modified",
       });
     }
-
     
 // ---------------------------------------------------------
 // STEP 02.6B.1 — Secure Project News read endpoint.
@@ -510,7 +509,139 @@ if (req.query?.action === "project-news") {
   });
 }
 
+// ---------------------------------------------------------
+// STEP 02.6B.3 — Secure Project News create endpoint.
+// Admin-only. Explicit publication. Same-origin protection.
+// ---------------------------------------------------------
+if (req.query?.action === "create-project-news") {
+  res.setHeader("Cache-Control", "no-store");
 
+  if (req.method !== "POST") {
+    res.setHeader("Allow", "POST");
+
+    return res.status(405).json({
+      success: false,
+      error: "Method not allowed",
+    });
+  }
+
+  const token = getAdminTokenFromRequest(req);
+
+  if (!verifyAdminToken(token)) {
+    return res.status(401).json({
+      success: false,
+      error: "Unauthorized",
+    });
+  }
+
+  const origin = req.headers.origin;
+  const host = req.headers.host;
+
+  if (!host || origin !== `https://${host}`) {
+    return res.status(403).json({
+      success: false,
+      error: "Invalid origin",
+    });
+  }
+
+  const contentType = String(
+    req.headers["content-type"] || ""
+  ).split(";")[0].trim().toLowerCase();
+
+  if (contentType !== "application/json") {
+    return res.status(415).json({
+      success: false,
+      error: "Unsupported content type",
+    });
+  }
+
+  const body = req.body;
+
+  if (
+    !body ||
+    typeof body !== "object" ||
+    Array.isArray(body)
+  ) {
+    return res.status(400).json({
+      success: false,
+      error: "Invalid request body",
+    });
+  }
+
+  const allowedFields = [
+    "title",
+    "message",
+    "is_published",
+  ];
+
+  if (
+    Object.keys(body).some(
+      key => !allowedFields.includes(key)
+    )
+  ) {
+    return res.status(400).json({
+      success: false,
+      error: "Unexpected request fields",
+    });
+  }
+
+  const title =
+    typeof body.title === "string"
+      ? body.title.trim()
+      : "";
+
+  const message =
+    typeof body.message === "string"
+      ? body.message.trim()
+      : "";
+
+  if (!title || title.length > 200) {
+    return res.status(400).json({
+      success: false,
+      error: "Invalid news title",
+    });
+  }
+
+  if (!message || message.length > 10000) {
+    return res.status(400).json({
+      success: false,
+      error: "Invalid news message",
+    });
+  }
+
+  if (typeof body.is_published !== "boolean") {
+    return res.status(400).json({
+      success: false,
+      error: "Invalid publication status",
+    });
+  }
+
+  const supabase = getSupabaseAdmin();
+
+  const { data, error } = await supabase
+    .from("project_news")
+    .insert({
+      title,
+      message,
+      is_published: body.is_published,
+    })
+    .select("id, title, message, is_published, created_at")
+    .single();
+
+  if (error) {
+    console.error("Admin project news create error:", error);
+
+    return res.status(500).json({
+      success: false,
+      error: "Failed to create project news",
+    });
+  }
+
+  return res.status(201).json({
+    success: true,
+    news: data,
+  });
+}
 
     // ---------------------------------------------------------
     // GET ?action=impact-donations
