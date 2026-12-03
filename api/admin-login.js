@@ -460,6 +460,58 @@ export default async function handler(req, res) {
       });
     }
 
+    
+// ---------------------------------------------------------
+// STEP 02.6B.1 — Secure Project News read endpoint.
+// Admin-only. Read-only. No database modifications.
+// ---------------------------------------------------------
+if (req.query?.action === "project-news") {
+  res.setHeader("Cache-Control", "no-store");
+
+  if (req.method !== "GET") {
+    res.setHeader("Allow", "GET");
+
+    return res.status(405).json({
+      success: false,
+      error: "Method not allowed",
+    });
+  }
+
+  const token = getAdminTokenFromRequest(req);
+
+  if (!verifyAdminToken(token)) {
+    return res.status(401).json({
+      success: false,
+      error: "Unauthorized",
+    });
+  }
+
+  const supabase = getSupabaseAdmin();
+
+  const { data, error } = await supabase
+    .from("project_news")
+    .select("id, title, message, is_published, created_at")
+    .order("created_at", { ascending: false })
+    .order("id", { ascending: false })
+    .limit(30);
+
+  if (error) {
+    console.error("Admin project news read error:", error);
+
+    return res.status(500).json({
+      success: false,
+      error: "Failed to load project news",
+    });
+  }
+
+  return res.status(200).json({
+    success: true,
+    news: data || [],
+  });
+}
+
+
+
     // ---------------------------------------------------------
     // GET ?action=impact-donations
     // Load Humanity Impact donations for the authenticated admin.
