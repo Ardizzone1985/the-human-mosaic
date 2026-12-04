@@ -1140,12 +1140,15 @@ if (req.query?.action === "create-project-news") {
 
     // ---------------------------------------------------------
 // GET ?action=submission-stats
-// Secure Admin submission counters.
+// Secure Admin submission statistics.
+// Read-only: no database modifications.
 // ---------------------------------------------------------
 if (
   req.method === "GET" &&
   req.query?.action === "submission-stats"
 ) {
+  res.setHeader("Cache-Control", "no-store");
+
   const token = getAdminTokenFromRequest(req);
 
   if (!verifyAdminToken(token)) {
@@ -1155,40 +1158,35 @@ if (
     });
   }
 
-  res.setHeader("Cache-Control", "no-store");
-
   const supabase = getSupabaseAdmin();
 
-  const [pending, approved, rejected] = await Promise.all([
-    supabase
-      .from("submissions")
-      .select("submission_id", { count: "exact", head: true })
-      .eq("approval_status", "pending"),
+  const [pendingResult, approvedResult, rejectedResult] =
+    await Promise.all([
+      supabase
+        .from("submissions")
+        .select("*", { count: "exact", head: true })
+        .eq("approval_status", "pending"),
 
-    supabase
-      .from("submissions")
-      .select("submission_id", { count: "exact", head: true })
-      .eq("approval_status", "approved"),
+      supabase
+        .from("submissions")
+        .select("*", { count: "exact", head: true })
+        .eq("approval_status", "approved"),
 
-    supabase
-      .from("submissions")
-      .select("submission_id", { count: "exact", head: true })
-      .eq("approval_status", "rejected"),
-  ]);
+      supabase
+        .from("submissions")
+        .select("*", { count: "exact", head: true })
+        .eq("approval_status", "rejected"),
+    ]);
 
   if (
-    pending.error ||
-    approved.error ||
-    rejected.error ||
-    pending.count === null ||
-    approved.count === null ||
-    rejected.count === null
+    pendingResult.error ||
+    approvedResult.error ||
+    rejectedResult.error ||
+    !Number.isSafeInteger(pendingResult.count) ||
+    !Number.isSafeInteger(approvedResult.count) ||
+    !Number.isSafeInteger(rejectedResult.count)
   ) {
-    console.error("Admin submission stats error:", {
-      pending: pending.error,
-      approved: approved.error,
-      rejected: rejected.error,
-    });
+    console.error("Admin submission statistics query failed");
 
     return res.status(500).json({
       success: false,
@@ -1198,9 +1196,9 @@ if (
 
   return res.status(200).json({
     success: true,
-    pending: pending.count,
-    approved: approved.count,
-    rejected: rejected.count,
+    pending: pendingResult.count,
+    approved: approvedResult.count,
+    rejected: rejectedResult.count,
   });
 }
 
