@@ -841,17 +841,37 @@
   const list = document.getElementById("publishedNewsList");
   if (!list) return;
 
-  list.innerHTML = "Loading news...";
+  list.textContent = "Loading news...";
 
-  const { data, error } = await supabaseClient
-    .from("project_news")
-    .select("id, title, message, created_at")
-    .order("created_at", { ascending: false })
-    .limit(30);
+  let data;
 
-  if (error) {
-    console.error(error);
-    list.innerHTML = "Error loading news.";
+  try {
+    const response = await fetch(
+      "/api/admin-login?action=project-news",
+      {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+      }
+    );
+
+    const result = await response.json();
+
+    if (!response.ok || result.success !== true) {
+      throw new Error(
+        result.error || "Unable to load project news."
+      );
+    }
+
+    if (!Array.isArray(result.news)) {
+      throw new Error("Invalid project news response.");
+    }
+
+    data = result.news;
+
+  } catch (error) {
+    console.error("Project news load error:", error);
+    list.textContent = "Error loading news.";
     return;
   }
 
