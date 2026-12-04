@@ -955,6 +955,70 @@ export default async function handler(req, res) {
     // Load comments for the authenticated admin.
     // ---------------------------------------------------------
     
+// ---------------------------------------------------------
+// GET ?action=submission-stats
+// Secure Admin submission statistics.
+// Read-only: no database modifications.
+// ---------------------------------------------------------
+if (
+  req.method === "GET" &&
+  req.query?.action === "submission-stats"
+) {
+  res.setHeader("Cache-Control", "no-store");
+
+  const token = getAdminTokenFromRequest(req);
+
+  if (!verifyAdminToken(token)) {
+    return res.status(401).json({
+      success: false,
+      error: "Unauthorized",
+    });
+  }
+
+  const supabase = getSupabaseAdmin();
+
+  const [pendingResult, approvedResult, rejectedResult] =
+    await Promise.all([
+      supabase
+        .from("submissions")
+        .select("*", { count: "exact", head: true })
+        .eq("approval_status", "pending"),
+
+      supabase
+        .from("submissions")
+        .select("*", { count: "exact", head: true })
+        .eq("approval_status", "approved"),
+
+      supabase
+        .from("submissions")
+        .select("*", { count: "exact", head: true })
+        .eq("approval_status", "rejected"),
+    ]);
+
+  if (
+    pendingResult.error ||
+    approvedResult.error ||
+    rejectedResult.error ||
+    !Number.isSafeInteger(pendingResult.count) ||
+    !Number.isSafeInteger(approvedResult.count) ||
+    !Number.isSafeInteger(rejectedResult.count)
+  ) {
+    console.error("Admin submission statistics query failed");
+
+    return res.status(500).json({
+      success: false,
+      error: "Failed to load submission statistics",
+    });
+  }
+
+  return res.status(200).json({
+    success: true,
+    pending: pendingResult.count,
+    approved: approvedResult.count,
+    rejected: rejectedResult.count,
+  });
+}
+    
     // ---------------------------------------------------------
     // GET ?action=approval-inspect&submissionId=...
     // Secure read-only inspection of one submission and slot.
