@@ -787,26 +787,60 @@
     alert("Please write both title and message.");
     return;
   }
-
+  
   if (newsId) {
 
-    const { error } = await supabaseClient
-      .from("project_news")
-      .update({
-        title,
-        message
-      })
-      .eq("id", newsId);
+    const button =
+      document.getElementById("newsSubmitBtn");
 
-    if (error) {
-      console.error(error);
-      alert("Error updating news.");
+    if (button.disabled) return;
+
+    button.disabled = true;
+    button.textContent = "Updating...";
+
+    try {
+      const response = await fetch(
+        "/api/admin-login?action=update-project-news",
+        {
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            id: newsId,
+            title,
+            message,
+          }),
+        }
+      );
+
+      const result = await response.json();
+
+      if (!response.ok || result.success !== true) {
+        throw new Error(
+          result.error || "Unable to update news."
+        );
+      }
+
+      alert("News updated successfully ✅");
+
+    } catch (error) {
+      console.error("Project news update error:", error);
+
+      alert(
+        "Update not confirmed. Check the news list before retrying."
+      );
+
       return;
+
+    } finally {
+      button.disabled = false;
+      button.textContent = "Update News";
     }
 
-    alert("News updated successfully ✅");
-
-    } else {
+  } else {
 
     const button =
       document.getElementById("newsSubmitBtn");
