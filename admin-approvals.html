@@ -772,7 +772,25 @@
 
     const supabaseClient = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
+    let projectNewsSaveInProgress = false;
+
+function setProjectNewsSaveState(isSaving) {
+  projectNewsSaveInProgress = isSaving;
+
+  document.getElementById("newsTitle").disabled = isSaving;
+  document.getElementById("newsMessage").disabled = isSaving;
+  document.getElementById("newsSubmitBtn").disabled = isSaving;
+
+  document
+    .querySelectorAll("#publishedNewsList button")
+    .forEach((button) => {
+      button.disabled = isSaving;
+    });
+}
+
     async function saveProjectNews() {
+
+        if (projectNewsSaveInProgress) return;
 
   const newsId =
     document.getElementById("editingNewsId").value;
@@ -795,8 +813,8 @@
 
     if (button.disabled) return;
 
-    button.disabled = true;
-    button.textContent = "Updating...";
+setProjectNewsSaveState(true);
+button.textContent = "Updating...";
 
     try {
       const response = await fetch(
@@ -825,6 +843,7 @@
       }
 
       alert("News updated successfully ✅");
+      await loadPublishedNews();
 
     } catch (error) {
       console.error("Project news update error:", error);
@@ -836,9 +855,9 @@
       return;
 
     } finally {
-      button.disabled = false;
-      button.textContent = "Update News";
-    }
+  setProjectNewsSaveState(false);
+  button.textContent = "Update News";
+}
 
   } else {
 
@@ -847,8 +866,8 @@
 
     if (button.disabled) return;
 
-    button.disabled = true;
-    button.textContent = "Publishing...";
+setProjectNewsSaveState(true);
+button.textContent = "Publishing...";
 
     try {
       const response = await fetch(
@@ -877,6 +896,7 @@
       }
 
       alert("News published successfully ✅");
+      await loadPublishedNews();
 
     } catch (error) {
       console.error("Project news creation error:", error);
@@ -888,9 +908,9 @@
       return;
 
     } finally {
-      button.disabled = false;
-      button.textContent = "Publish News";
-    }
+  setProjectNewsSaveState(false);
+  button.textContent = "Publish News";
+}
   }
 
   document.getElementById("editingNewsId").value = "";
@@ -899,8 +919,6 @@
 
   document.getElementById("newsSubmitBtn").innerText =
     "Publish News";
-
-  loadPublishedNews();
 }
 
     async function loadPublishedNews() {
@@ -963,9 +981,17 @@
       </button>
     </div>
   `).join("");
+
+  if (projectNewsSaveInProgress) {
+    list.querySelectorAll("button").forEach((button) => {
+      button.disabled = true;
+    });
+  }
 }
 
 function editProjectNews(id, title, message) {
+  if (projectNewsSaveInProgress) return;
+
   document.getElementById("editingNewsId").value = id;
   document.getElementById("newsTitle").value = title;
   document.getElementById("newsMessage").value = message;
@@ -975,6 +1001,8 @@ function editProjectNews(id, title, message) {
 }
 
 async function deleteProjectNews(id) {
+  if (projectNewsSaveInProgress) return;
+
   const ok = confirm("Delete this news?");
   if (!ok) return;
 
