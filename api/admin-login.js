@@ -794,6 +794,136 @@ if (req.query?.action === "update-project-news") {
 }
 
     // ---------------------------------------------------------
+// STEP 02.6B.7 — Secure Project News delete endpoint.
+// Admin-only. Same-origin protection.
+// Delete exactly the requested news and verify the result.
+// ---------------------------------------------------------
+if (req.query?.action === "delete-project-news") {
+  res.setHeader("Cache-Control", "no-store");
+
+  if (req.method !== "POST") {
+    res.setHeader("Allow", "POST");
+
+    return res.status(405).json({
+      success: false,
+      error: "Method not allowed",
+    });
+  }
+
+  const token = getAdminTokenFromRequest(req);
+
+  if (!verifyAdminToken(token)) {
+    return res.status(401).json({
+      success: false,
+      error: "Unauthorized",
+    });
+  }
+
+  const origin = req.headers.origin;
+  const host = req.headers.host;
+
+  if (!host || origin !== `https://${host}`) {
+    return res.status(403).json({
+      success: false,
+      error: "Invalid origin",
+    });
+  }
+
+  const contentType = String(
+    req.headers["content-type"] || ""
+  ).split(";")[0].trim().toLowerCase();
+
+  if (contentType !== "application/json") {
+    return res.status(415).json({
+      success: false,
+      error: "Unsupported content type",
+    });
+  }
+
+  const body = req.body;
+
+  if (
+    !body ||
+    typeof body !== "object" ||
+    Array.isArray(body)
+  ) {
+    return res.status(400).json({
+      success: false,
+      error: "Invalid request body",
+    });
+  }
+
+  const allowedFields = ["id"];
+
+  if (
+    Object.keys(body).some(
+      key => !allowedFields.includes(key)
+    )
+  ) {
+    return res.status(400).json({
+      success: false,
+      error: "Unexpected request fields",
+    });
+  }
+
+  const id =
+    typeof body.id === "string"
+      ? body.id.trim().toLowerCase()
+      : "";
+
+  const validId =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id);
+
+  if (!validId) {
+    return res.status(400).json({
+      success: false,
+      error: "Invalid news ID",
+    });
+  }
+
+  const supabase = getSupabaseAdmin();
+
+  const { data, error } = await supabase
+    .from("project_news")
+    .delete()
+    .eq("id", id)
+    .select("id")
+    .maybeSingle();
+
+  if (error) {
+    console.error("Admin project news delete error:", error);
+
+    return res.status(500).json({
+      success: false,
+      error: "Failed to delete project news",
+    });
+  }
+
+  if (!data) {
+    return res.status(404).json({
+      success: false,
+      error: "Project news not found",
+    });
+  }
+
+  if (data.id !== id) {
+    console.error("Unexpected project news delete result");
+
+    return res.status(500).json({
+      success: false,
+      error: "Deletion result could not be verified",
+    });
+  }
+
+  return res.status(200).json({
+    success: true,
+    deletedNews: {
+      id: data.id,
+    },
+  });
+}
+
+    // ---------------------------------------------------------
     // GET ?action=impact-donations
     // Load Humanity Impact donations for the authenticated admin.
     // ---------------------------------------------------------
