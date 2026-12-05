@@ -806,25 +806,57 @@
 
     alert("News updated successfully ✅");
 
-  } else {
+    } else {
 
-    const { error } = await supabaseClient
-      .from("project_news")
-      .insert([
+    const button =
+      document.getElementById("newsSubmitBtn");
+
+    if (button.disabled) return;
+
+    button.disabled = true;
+    button.textContent = "Publishing...";
+
+    try {
+      const response = await fetch(
+        "/api/admin-login?action=create-project-news",
         {
-          title,
-          message,
-          is_published: true
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            title,
+            message,
+            is_published: true,
+          }),
         }
-      ]);
+      );
 
-    if (error) {
-      console.error(error);
-      alert("Error publishing news.");
+      const result = await response.json();
+
+      if (!response.ok || result.success !== true) {
+        throw new Error(
+          result.error || "Unable to publish news."
+        );
+      }
+
+      alert("News published successfully ✅");
+
+    } catch (error) {
+      console.error("Project news creation error:", error);
+
+      alert(
+        "Publication not confirmed. Check the news list before retrying."
+      );
+
       return;
-    }
 
-    alert("News published successfully ✅");
+    } finally {
+      button.disabled = false;
+      button.textContent = "Publish News";
+    }
   }
 
   document.getElementById("editingNewsId").value = "";
