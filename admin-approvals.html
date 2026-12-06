@@ -1003,22 +1003,77 @@ function editProjectNews(id, title, message) {
 async function deleteProjectNews(id) {
   if (projectNewsSaveInProgress) return;
 
-  const ok = confirm("Delete this news?");
-  if (!ok) return;
-
-  const { error } = await supabaseClient
-    .from("project_news")
-    .delete()
-    .eq("id", id);
-
-  if (error) {
-    console.error(error);
-    alert("Error deleting news.");
+  if (
+    typeof id !== "string" ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
+  ) {
+    alert("Invalid news ID.");
     return;
   }
 
-  alert("News deleted ✅");
-  loadPublishedNews();
+  const confirmed = confirm(
+    "Delete this news permanently?\n\nThis action cannot be undone."
+  );
+
+  if (!confirmed) return;
+
+  setProjectNewsSaveState(true);
+
+  try {
+    const response = await fetch(
+      "/api/admin-login?action=delete-project-news",
+      {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          id,
+        }),
+      }
+    );
+
+    const result = await response.json();
+
+    if (
+      !response.ok ||
+      result.success !== true ||
+      result.deletedNews?.id !== id
+    ) {
+      throw new Error(
+        result.error || "Unable to confirm news deletion."
+      );
+    }
+
+    const editingId =
+      document.getElementById("editingNewsId");
+
+    if (editingId.value === id) {
+      editingId.value = "";
+
+      document.getElementById("newsTitle").value = "";
+      document.getElementById("newsMessage").value = "";
+
+      document.getElementById("newsSubmitBtn").textContent =
+        "Publish News";
+    }
+
+    alert("News deleted successfully ✅");
+
+    await loadPublishedNews();
+
+  } catch (error) {
+    console.error("Project news deletion error:", error);
+
+    alert(
+      "Deletion not confirmed. Check the news list before retrying."
+    );
+
+  } finally {
+    setProjectNewsSaveState(false);
+  }
 }
     
     const grid = document.getElementById("grid");
