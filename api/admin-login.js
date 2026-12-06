@@ -922,49 +922,57 @@ if (req.query?.action === "delete-project-news") {
     },
   });
 }
+    
+// ---------------------------------------------------------
+// STEP 05.2 — Secure Humanity Impact Donations read endpoint.
+// Admin-only. Read-only. No database modifications.
+// ---------------------------------------------------------
+if (req.query?.action === "impact-donations") {
+  res.setHeader("Cache-Control", "no-store");
 
-    // ---------------------------------------------------------
-    // GET ?action=impact-donations
-    // Load Humanity Impact donations for the authenticated admin.
-    // ---------------------------------------------------------
-    if (
-      req.method === "GET" &&
-      req.query?.action === "impact-donations"
-    ) {
-      const token = getAdminTokenFromRequest(req);
+  if (req.method !== "GET") {
+    res.setHeader("Allow", "GET");
 
-      if (!verifyAdminToken(token)) {
-        return res.status(401).json({
-          error: "Unauthorized",
-        });
-      }
+    return res.status(405).json({
+      success: false,
+      error: "Method not allowed",
+    });
+  }
 
-      const supabase = getSupabaseAdmin();
+  const token = getAdminTokenFromRequest(req);
 
-      const { data, error } = await supabase
-        .from("impact_donations")
-        .select(
-          "id, title, organization_name, cause, description, amount, currency, donation_date, is_published, created_at, updated_at"
-        )
-        .order("donation_date", { ascending: false })
-        .order("created_at", { ascending: false });
+  if (!verifyAdminToken(token)) {
+    return res.status(401).json({
+      success: false,
+      error: "Unauthorized",
+    });
+  }
 
-      if (error) {
-        console.error(
-          "Admin impact donations query error:",
-          error
-        );
+  const supabase = getSupabaseAdmin();
 
-        return res.status(500).json({
-          error: "Failed to load impact donations",
-        });
-      }
+  const { data, error } = await supabase
+    .from("impact_donations")
+    .select(
+      "id, title, organization_name, cause, description, amount, currency, donation_date, is_published, created_at, updated_at"
+    )
+    .order("donation_date", { ascending: false })
+    .order("created_at", { ascending: false })
+    .order("id", { ascending: false });
 
-      return res.status(200).json({
-        success: true,
-        donations: data || [],
-      });
-    }
+  if (error || !Array.isArray(data)) {
+    console.error("Admin impact donations read error:", error);
+
+    return res.status(500).json({
+      success: false,
+      error: "Failed to load impact donations",
+    });
+  }
+
+  return res.status(200).json({
+    success: true,
+    donations: data,
+  });
+}
 
     // ---------------------------------------------------------
     // POST ?action=create-impact-donation
