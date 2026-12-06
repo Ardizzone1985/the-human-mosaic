@@ -920,14 +920,12 @@ button.textContent = "Publishing...";
   document.getElementById("newsSubmitBtn").innerText =
     "Publish News";
 }
-
-    async function loadPublishedNews() {
+    
+async function loadPublishedNews() {
   const list = document.getElementById("publishedNewsList");
   if (!list) return;
 
   list.textContent = "Loading news...";
-
-  let data;
 
   try {
     const response = await fetch(
@@ -941,9 +939,9 @@ button.textContent = "Publishing...";
 
     const result = await response.json();
 
-    if (!response.ok || result.success !== true) {
+    if (!response.ok || result?.success !== true) {
       throw new Error(
-        result.error || "Unable to load project news."
+        result?.error || "Unable to load project news."
       );
     }
 
@@ -951,41 +949,103 @@ button.textContent = "Publishing...";
       throw new Error("Invalid project news response.");
     }
 
-    data = result.news;
+    const data = result.news;
+
+    if (data.length === 0) {
+      list.textContent = "No news published yet.";
+      return;
+    }
+
+    const uuidPattern =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    const fragment = document.createDocumentFragment();
+
+    for (const item of data) {
+      if (
+        !item ||
+        typeof item !== "object" ||
+        Array.isArray(item) ||
+        typeof item.id !== "string" ||
+        !uuidPattern.test(item.id) ||
+        typeof item.title !== "string" ||
+        typeof item.message !== "string" ||
+        typeof item.created_at !== "string" ||
+        !Number.isFinite(Date.parse(item.created_at))
+      ) {
+        throw new Error("Invalid project news item.");
+      }
+
+      const card = document.createElement("div");
+
+      card.style.cssText =
+        "border:1px solid #ddd; border-radius:14px; padding:14px; background:#fcfcfb;";
+
+      const title = document.createElement("strong");
+      title.textContent = item.title;
+
+      const date = document.createElement("div");
+
+      date.style.cssText =
+        "font-size:0.82rem; color:#777; margin:6px 0;";
+
+      date.textContent =
+        new Date(item.created_at).toLocaleString();
+
+      const message = document.createElement("div");
+
+      message.style.cssText =
+        "color:#555; margin-bottom:12px;";
+
+      message.textContent = item.message;
+
+      const editButton = document.createElement("button");
+
+      editButton.type = "button";
+      editButton.className = "filter-btn";
+      editButton.textContent = "Edit";
+      editButton.disabled = projectNewsSaveInProgress;
+
+      editButton.addEventListener("click", () => {
+        if (projectNewsSaveInProgress) return;
+
+        editProjectNews(
+          item.id,
+          item.title,
+          item.message
+        );
+      });
+
+      const deleteButton = document.createElement("button");
+
+      deleteButton.type = "button";
+      deleteButton.className = "delete-btn";
+      deleteButton.textContent = "Delete";
+      deleteButton.disabled = projectNewsSaveInProgress;
+
+      deleteButton.addEventListener("click", () => {
+        if (projectNewsSaveInProgress) return;
+
+        deleteProjectNews(item.id);
+      });
+
+      card.append(
+        title,
+        date,
+        message,
+        editButton,
+        document.createTextNode(" "),
+        deleteButton
+      );
+
+      fragment.appendChild(card);
+    }
+
+    list.replaceChildren(fragment);
 
   } catch (error) {
     console.error("Project news load error:", error);
     list.textContent = "Error loading news.";
-    return;
-  }
-
-  if (!data || data.length === 0) {
-    list.innerHTML = "No news published yet.";
-    return;
-  }
-
-  list.innerHTML = data.map(item => `
-    <div style="border:1px solid #ddd; border-radius:14px; padding:14px; background:#fcfcfb;">
-      <strong>${item.title}</strong>
-      <div style="font-size:0.82rem; color:#777; margin:6px 0;">
-        ${new Date(item.created_at).toLocaleString()}
-      </div>
-      <div style="color:#555; margin-bottom:12px;">${item.message}</div>
-
-      <button class="filter-btn" onclick="editProjectNews('${item.id}', \`${item.title.replace(/`/g, "\\`")}\`, \`${item.message.replace(/`/g, "\\`")}\`)">
-        Edit
-      </button>
-
-      <button class="delete-btn" onclick="deleteProjectNews('${item.id}')">
-        Delete
-      </button>
-    </div>
-  `).join("");
-
-  if (projectNewsSaveInProgress) {
-    list.querySelectorAll("button").forEach((button) => {
-      button.disabled = true;
-    });
   }
 }
 
