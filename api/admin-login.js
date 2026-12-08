@@ -1324,107 +1324,304 @@ if (req.query?.action === "impact-donations") {
       });
     }
 
-        // ---------------------------------------------------------
-    // POST ?action=update-impact-donation
-    // Update a Humanity Impact donation as authenticated admin.
     // ---------------------------------------------------------
-    if (
-      req.method === "POST" &&
-      req.query?.action === "update-impact-donation"
-    ) {
+    // STEP 05.6C — Secure Humanity Impact donation UPDATE.
+    // Admin-only. Same-origin. Strict EUR donation validation.
+    // Atomic optimistic concurrency using id and updated_at.
+    // ---------------------------------------------------------
+    if (req.query?.action === "update-impact-donation") {
+      res.setHeader("Cache-Control", "no-store");
+
+      if (req.method !== "POST") {
+        res.setHeader("Allow", "POST");
+
+        return res.status(405).json({
+          success: false,
+          error: "Method not allowed",
+        });
+      }
+
       const token = getAdminTokenFromRequest(req);
 
       if (!verifyAdminToken(token)) {
         return res.status(401).json({
+          success: false,
           error: "Unauthorized",
         });
       }
 
-      const {
-        id,
-        title,
-        organizationName,
-        cause,
-        description,
-        amount,
-        currency,
-        donationDate,
-        isPublished,
-      } = req.body || {};
-
-      const cleanId =
-        typeof id === "string" ? id.trim() : "";
-
-      const cleanTitle =
-        typeof title === "string" ? title.trim() : "";
-
-      const cleanOrganizationName =
-        typeof organizationName === "string"
-          ? organizationName.trim()
-          : "";
-
-      const cleanCause =
-        typeof cause === "string" && cause.trim()
-          ? cause.trim()
-          : null;
-
-      const cleanDescription =
-        typeof description === "string" && description.trim()
-          ? description.trim()
-          : null;
-
-      const numericAmount = Number(amount);
-
-      const cleanCurrency =
-        typeof currency === "string"
-          ? currency.trim().toUpperCase()
-          : "";
-
-      const cleanDonationDate =
-        typeof donationDate === "string"
-          ? donationDate.trim()
-          : "";
+      // Same-origin protection.
+      const origin = req.headers.origin;
+      const host = req.headers.host;
 
       if (
-        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
-          cleanId
+        typeof origin !== "string" ||
+        typeof host !== "string" ||
+        !host ||
+        origin !== `https://${host}`
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: "Invalid origin",
+        });
+      }
+
+      // Require JSON requests.
+      const contentType = String(
+        req.headers["content-type"] || ""
+      ).split(";")[0].trim().toLowerCase();
+
+      if (contentType !== "application/json") {
+        return res.status(415).json({
+          success: false,
+          error: "Unsupported content type",
+        });
+      }
+
+      const body = req.body;
+
+      if (
+        !body ||
+        typeof body !== "object" ||
+        Array.isArray(body)
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: "Invalid request body",
+        });
+      }
+
+      // Reject unexpected fields.
+      const allowedFields = [
+        "id",
+        "expectedUpdatedAt",
+        "title",
+        "organizationName",
+        "cause",
+        "description",
+        "amount",
+        "currency",
+        "donationDate",
+        "isPublished",
+      ];
+
+      if (
+        Object.keys(body).some(
+          key => !allowedFields.includes(key)
         )
       ) {
         return res.status(400).json({
+          success: false,
+          error: "Unexpected request fields",
+        });
+      }
+
+      // UPDATE is a full replacement: require all fields, including
+      // nullable fields, to avoid accidentally clearing stored data.
+      if (
+        allowedFields.some(
+          key => !Object.prototype.hasOwnProperty.call(body, key)
+        )
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: "Missing required update fields",
+        });
+      }
+
+      const cleanId =
+        typeof body.id === "string"
+          ? body.id.trim().toLowerCase()
+          : "";
+
+      if (
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(cleanId)
+      ) {
+        return res.status(400).json({
+          success: false,
           error: "Invalid donation ID",
         });
       }
 
-      if (!cleanTitle) {
+      // Compare UTC timestamp strings at PostgreSQL precision (six
+      // fractional digits). Never round the incoming version for the filter.
+      function canonicalUtcVersion(value) {
+        if (typeof value !== "string") return null;
+
+        const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(?:Z|\+00:00)$/.exec(value);
+        if (!match || match[0] !== value || match[1].startsWith("0000-")) return null;
+
+        const normalized =
+          match[1] + "." + (match[2] || "").padEnd(6, "0") + "Z";
+        const parsed = new Date(normalized);
+
+        if (
+          !Number.isFinite(parsed.getTime()) ||
+          parsed.toISOString().slice(0, 19) !== match[1]
+        ) {
+          return null;
+        }
+
+        return normalized;
+      }
+
+      const expectedUpdatedAt = body.expectedUpdatedAt;
+      const expectedVersion = canonicalUtcVersion(expectedUpdatedAt);
+
+      if (!expectedVersion) {
         return res.status(400).json({
-          error: "Title is required",
+          success: false,
+          error: "Invalid expected donation version",
         });
       }
 
-      if (!cleanOrganizationName) {
+      // Required text fields.
+      const cleanTitle =
+        typeof body.title === "string"
+          ? body.title.trim()
+          : "";
+
+      const cleanOrganizationName =
+        typeof body.organizationName === "string"
+          ? body.organizationName.trim()
+          : "";
+
+      if (!cleanTitle || cleanTitle.length > 200) {
         return res.status(400).json({
-          error: "Organization name is required",
+          success: false,
+          error: "Invalid donation title",
         });
       }
 
       if (
-        !Number.isFinite(numericAmount) ||
-        numericAmount <= 0
+        !cleanOrganizationName ||
+        cleanOrganizationName.length > 200
       ) {
         return res.status(400).json({
-          error: "Amount must be greater than zero",
+          success: false,
+          error: "Invalid organization name",
         });
       }
 
-      if (!/^[A-Z]{3}$/.test(cleanCurrency)) {
+      // Optional text fields must be strings or null.
+      if (
+        body.cause !== undefined &&
+        body.cause !== null &&
+        typeof body.cause !== "string"
+      ) {
         return res.status(400).json({
-          error: "Currency must be a valid 3-letter code",
+          success: false,
+          error: "Invalid donation cause",
         });
       }
 
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDonationDate)) {
+      if (
+        body.description !== undefined &&
+        body.description !== null &&
+        typeof body.description !== "string"
+      ) {
         return res.status(400).json({
-          error: "Donation date must use YYYY-MM-DD format",
+          success: false,
+          error: "Invalid donation description",
+        });
+      }
+
+      const cleanCause =
+        typeof body.cause === "string"
+          ? body.cause.trim() || null
+          : null;
+
+      const cleanDescription =
+        typeof body.description === "string"
+          ? body.description.trim() || null
+          : null;
+
+      if (cleanCause && cleanCause.length > 500) {
+        return res.status(400).json({
+          success: false,
+          error: "Donation cause is too long",
+        });
+      }
+
+      if (
+        cleanDescription &&
+        cleanDescription.length > 10000
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: "Donation description is too long",
+        });
+      }
+
+      // Strict monetary validation.
+      // Compatible with the existing frontend string payload.
+      const rawAmount = body.amount;
+
+      const amountText =
+        typeof rawAmount === "string"
+          ? rawAmount.trim()
+          : typeof rawAmount === "number" &&
+            Number.isFinite(rawAmount)
+            ? String(rawAmount)
+            : "";
+
+      if (
+        !/^\d{1,10}(?:\.\d{1,2})?$/.test(amountText)
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: "Invalid donation amount",
+        });
+      }
+
+      const [wholePart, decimalPart = ""] =
+        amountText.split(".");
+
+      const amountCents =
+        Number(wholePart) * 100 +
+        Number(decimalPart.padEnd(2, "0"));
+
+      if (
+        !Number.isSafeInteger(amountCents) ||
+        amountCents < 1 ||
+        amountCents > 999999999999
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: "Donation amount out of range",
+        });
+      }
+
+      const canonicalAmount =
+        `${Math.floor(amountCents / 100)}.` +
+        String(amountCents % 100).padStart(2, "0");
+
+      // Humanity Impact uses EUR exclusively.
+      const cleanCurrency =
+        typeof body.currency === "string"
+          ? body.currency.trim().toUpperCase()
+          : "";
+
+      if (cleanCurrency !== "EUR") {
+        return res.status(400).json({
+          success: false,
+          error: "Only EUR donations are supported",
+        });
+      }
+
+      // Validate calendar date and reject future donations.
+      const cleanDonationDate =
+        typeof body.donationDate === "string"
+          ? body.donationDate.trim()
+          : "";
+
+      if (
+        !/^\d{4}-\d{2}-\d{2}$/.test(cleanDonationDate) ||
+        cleanDonationDate.startsWith("0000-")
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: "Invalid donation date format",
         });
       }
 
@@ -1438,52 +1635,164 @@ if (req.query?.action === "impact-donations") {
           cleanDonationDate
       ) {
         return res.status(400).json({
+          success: false,
           error: "Invalid donation date",
         });
       }
 
-      const supabase = getSupabaseAdmin();
+      const todayUTC =
+        new Date().toISOString().slice(0, 10);
 
-      const { data, error } = await supabase
-        .from("impact_donations")
-        .update({
-          title: cleanTitle,
-          organization_name: cleanOrganizationName,
-          cause: cleanCause,
-          description: cleanDescription,
-          amount: numericAmount,
-          currency: cleanCurrency,
-          donation_date: cleanDonationDate,
-          is_published: isPublished === true,
-          updated_at: new Date().toISOString(),
-        })
-        .eq("id", cleanId)
-        .select(
-          "id, title, organization_name, cause, description, amount, currency, donation_date, is_published, created_at, updated_at"
-        )
-        .maybeSingle();
+      if (cleanDonationDate > todayUTC) {
+        return res.status(400).json({
+          success: false,
+          error: "Donation date cannot be in the future",
+        });
+      }
 
-      if (error) {
-        console.error(
-          "Admin impact donation update error:",
-          error
-        );
+      // Require an explicit publication decision.
+      if (typeof body.isPublished !== "boolean") {
+        return res.status(400).json({
+          success: false,
+          error: "Invalid publication status",
+        });
+      }
+
+      // Database access only after all validations pass.
+      // Advance the version even for two requests within one millisecond.
+      // Keep the original microseconds in the conditional UPDATE filter.
+      const nextVersionDate = new Date(
+        Math.max(Date.now(), Date.parse(expectedVersion) + 1)
+      );
+      if (
+        !Number.isFinite(nextVersionDate.getTime()) ||
+        nextVersionDate.getUTCFullYear() > 9999
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: "Invalid expected donation version",
+        });
+      }
+      const nextUpdatedAt = nextVersionDate.toISOString();
+
+      try {
+        const supabase = getSupabaseAdmin();
+
+        const { data, error } = await supabase
+          .from("impact_donations")
+          .update({
+            title: cleanTitle,
+            organization_name: cleanOrganizationName,
+            cause: cleanCause,
+            description: cleanDescription,
+            amount: canonicalAmount,
+            currency: cleanCurrency,
+            donation_date: cleanDonationDate,
+            is_published: body.isPublished,
+            updated_at: nextUpdatedAt,
+          })
+          .eq("id", cleanId)
+          .eq("updated_at", expectedUpdatedAt)
+          .select(
+            "id, title, organization_name, cause, description, amount, currency, donation_date, is_published, created_at, updated_at"
+          )
+          .maybeSingle();
+
+        if (error) {
+          console.error(
+            "Admin impact donation update error:",
+            error.code || "Unknown database error"
+          );
+
+          return res.status(500).json({
+            success: false,
+            error: "Failed to update impact donation",
+          });
+        }
+
+        // No row matched: distinguish a stale version from a missing row.
+        // This read is diagnostic only and must never trigger another UPDATE.
+        if (data === null) {
+          const { data: existing, error: lookupError } = await supabase
+            .from("impact_donations")
+            .select("id")
+            .eq("id", cleanId)
+            .maybeSingle();
+
+          if (
+            lookupError ||
+            (existing !== null && existing?.id !== cleanId)
+          ) {
+            console.error("Impact donation update conflict lookup failed");
+
+            return res.status(500).json({
+              success: false,
+              error: "Could not verify donation state",
+            });
+          }
+
+          if (existing === null) {
+            return res.status(404).json({
+              success: false,
+              error: "Impact donation not found",
+            });
+          }
+
+          return res.status(409).json({
+            success: false,
+            error: "Donation was changed by another operation. Reload and review before retrying.",
+          });
+        }
+
+        // Verify the returned record before reporting success.
+        const validReturnedRecord =
+          data !== null &&
+          typeof data === "object" &&
+          !Array.isArray(data) &&
+          data.id === cleanId &&
+          data.title === cleanTitle &&
+          data.organization_name === cleanOrganizationName &&
+          data.cause === cleanCause &&
+          data.description === cleanDescription &&
+          (
+            typeof data.amount === "number" ||
+            typeof data.amount === "string"
+          ) &&
+          Number(data.amount) === Number(canonicalAmount) &&
+          data.currency === cleanCurrency &&
+          data.donation_date === cleanDonationDate &&
+          data.is_published === body.isPublished &&
+          canonicalUtcVersion(data.created_at) !== null &&
+          canonicalUtcVersion(data.updated_at) ===
+            canonicalUtcVersion(nextUpdatedAt) &&
+          canonicalUtcVersion(data.updated_at) > expectedVersion &&
+          canonicalUtcVersion(data.updated_at) >=
+            canonicalUtcVersion(data.created_at);
+
+        if (!validReturnedRecord) {
+          console.error(
+            "Unexpected impact donation update result"
+          );
+
+          return res.status(500).json({
+            success: false,
+            error:
+              "Update result could not be verified. Inspect donations before retrying.",
+          });
+        }
+
+        return res.status(200).json({
+          success: true,
+          donation: data,
+        });
+      } catch {
+        console.error("Impact donation update operation failed");
 
         return res.status(500).json({
-          error: "Failed to update impact donation",
+          success: false,
+          error: "Failed to verify update. Inspect donations before retrying.",
         });
       }
-
-      if (!data) {
-        return res.status(404).json({
-          error: "Impact donation not found",
-        });
-      }
-
-      return res.status(200).json({
-        success: true,
-        donation: data,
-      });
     }
 
         // ---------------------------------------------------------
