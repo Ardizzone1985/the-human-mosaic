@@ -1795,67 +1795,195 @@ if (req.query?.action === "impact-donations") {
       }
     }
 
-        // ---------------------------------------------------------
-    // POST ?action=delete-impact-donation
-    // Delete a Humanity Impact donation as authenticated admin.
     // ---------------------------------------------------------
-    if (
-      req.method === "POST" &&
-      req.query?.action === "delete-impact-donation"
-    ) {
-      const token = getAdminTokenFromRequest(req);
+    // STEP 05.7B — Secure Humanity Impact donation DELETE.
+    // Admin-only. Same-origin. Atomic optimistic concurrency.
+    // ---------------------------------------------------------
+    if (req.query?.action === "delete-impact-donation") {
+      res.setHeader("Cache-Control", "no-store");
 
+      if (req.method !== "POST") {
+        res.setHeader("Allow", "POST");
+        return res.status(405).json({
+          success: false,
+          error: "Method not allowed",
+        });
+      }
+
+      const token = getAdminTokenFromRequest(req);
       if (!verifyAdminToken(token)) {
         return res.status(401).json({
+          success: false,
           error: "Unauthorized",
         });
       }
 
-      const { id } = req.body || {};
+      const origin = req.headers.origin;
+      const host = req.headers.host;
+      if (
+        typeof origin !== "string" ||
+        typeof host !== "string" ||
+        !host ||
+        origin !== `https://${host}`
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: "Invalid origin",
+        });
+      }
+
+      const contentType = String(
+        req.headers["content-type"] || ""
+      ).split(";")[0].trim().toLowerCase();
+      if (contentType !== "application/json") {
+        return res.status(415).json({
+          success: false,
+          error: "Unsupported content type",
+        });
+      }
+
+      const body = req.body;
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return res.status(400).json({
+          success: false,
+          error: "Invalid request body",
+        });
+      }
+
+      const allowedFields = ["id", "expectedUpdatedAt"];
+      if (Object.keys(body).some(key => !allowedFields.includes(key))) {
+        return res.status(400).json({
+          success: false,
+          error: "Unexpected request fields",
+        });
+      }
+
+      if (allowedFields.some(
+        key => !Object.prototype.hasOwnProperty.call(body, key)
+      )) {
+        return res.status(400).json({
+          success: false,
+          error: "Missing required delete fields",
+        });
+      }
 
       const cleanId =
-        typeof id === "string" ? id.trim() : "";
-
+        typeof body.id === "string" ? body.id.trim().toLowerCase() : "";
       if (
-        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(
-          cleanId
-        )
+        !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(cleanId)
       ) {
         return res.status(400).json({
+          success: false,
           error: "Invalid donation ID",
         });
       }
 
-      const supabase = getSupabaseAdmin();
+      // Same UTC/microsecond contract as the hardened UPDATE endpoint.
+      function canonicalUtcVersion(value) {
+        if (typeof value !== "string") return null;
+        const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(?:Z|\+00:00)$/.exec(value);
+        if (!match || match[0] !== value || match[1].startsWith("0000-")) {
+          return null;
+        }
 
-      const { data, error } = await supabase
-        .from("impact_donations")
-        .delete()
-        .eq("id", cleanId)
-        .select("id, title")
-        .maybeSingle();
+        const normalized =
+          match[1] + "." + (match[2] || "").padEnd(6, "0") + "Z";
+        const parsed = new Date(normalized);
+        return Number.isFinite(parsed.getTime()) &&
+          parsed.toISOString().slice(0, 19) === match[1]
+          ? normalized
+          : null;
+      }
 
-      if (error) {
-        console.error(
-          "Admin impact donation delete error:",
-          error
-        );
+      const expectedUpdatedAt = body.expectedUpdatedAt;
+      const expectedVersion = canonicalUtcVersion(expectedUpdatedAt);
+      if (!expectedVersion) {
+        return res.status(400).json({
+          success: false,
+          error: "Invalid expected donation version",
+        });
+      }
 
+      try {
+        const supabase = getSupabaseAdmin();
+
+        // Both conditions must match in the same DELETE statement.
+        // Never retry using only the ID. Preserve the raw UTC precision.
+        const { data, error } = await supabase
+          .from("impact_donations")
+          .delete()
+          .eq("id", cleanId)
+          .eq("updated_at", expectedUpdatedAt)
+          .select("id, title, updated_at")
+          .maybeSingle();
+
+        if (error) {
+          console.error("Admin impact donation delete error");
+          return res.status(500).json({
+            success: false,
+            error: "Failed to verify deletion. Inspect donations before retrying.",
+          });
+        }
+
+        if (data === null) {
+          // Diagnostic read only: distinguish missing from stale.
+          const { data: existing, error: lookupError } = await supabase
+            .from("impact_donations")
+            .select("id")
+            .eq("id", cleanId)
+            .maybeSingle();
+
+          if (lookupError || (existing !== null && existing?.id !== cleanId)) {
+            console.error("Impact donation delete conflict lookup failed");
+            return res.status(500).json({
+              success: false,
+              error: "Could not verify donation state. Inspect donations before retrying.",
+            });
+          }
+
+          if (existing === null) {
+            return res.status(404).json({
+              success: false,
+              error: "Impact donation not found",
+            });
+          }
+
+          return res.status(409).json({
+            success: false,
+            error: "Donation was changed by another operation. Reload and review before retrying.",
+          });
+        }
+
+        if (
+          !data ||
+          typeof data !== "object" ||
+          Array.isArray(data) ||
+          data.id !== cleanId ||
+          typeof data.title !== "string" ||
+          canonicalUtcVersion(data.updated_at) !== expectedVersion
+        ) {
+          console.error("Unexpected impact donation delete result");
+          return res.status(500).json({
+            success: false,
+            error: "Deletion result could not be verified. Inspect donations before retrying.",
+          });
+        }
+
+        return res.status(200).json({
+          success: true,
+          deletedDonation: {
+            id: data.id,
+            title: data.title,
+            updated_at: data.updated_at,
+          },
+        });
+      } catch {
+        console.error("Impact donation delete operation failed");
         return res.status(500).json({
-          error: "Failed to delete impact donation",
+          success: false,
+          error: "Failed to verify deletion. Inspect donations before retrying.",
         });
       }
-
-      if (!data) {
-        return res.status(404).json({
-          error: "Impact donation not found",
-        });
-      }
-
-      return res.status(200).json({
-        success: true,
-        deletedDonation: data,
-      });
     }
 
         // ---------------------------------------------------------

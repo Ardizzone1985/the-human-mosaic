@@ -1283,6 +1283,117 @@ function normalizeImpactDonationVersion(value) {
     : null;
 }
 
+function verifiedImpactDonationCreate(responseStatus, result, payload) {
+  const isObject = value =>
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value);
+
+  if (
+    responseStatus !== 201 ||
+    !isObject(result) ||
+    result.success !== true ||
+    !isObject(result.donation) ||
+    !isObject(payload)
+  ) {
+    return false;
+  }
+
+  const donation = result.donation;
+
+  const normalizeAmount = value => {
+    if (
+      typeof value !== "string" &&
+      typeof value !== "number"
+    ) {
+      return null;
+    }
+
+    const text = String(value).trim();
+    const match = /^(\d{1,10})(?:\.(\d{1,2}))?$/.exec(text);
+
+    if (!match || match[0] !== text) {
+      return null;
+    }
+
+    const cents =
+      Number(match[1]) * 100 +
+      Number((match[2] || "").padEnd(2, "0"));
+
+    return Number.isSafeInteger(cents) &&
+      cents >= 1 &&
+      cents <= 999999999999
+      ? cents
+      : null;
+  };
+
+  const normalizeOptional = value =>
+    value === null ? null : value.trim() || null;
+
+  if (
+    typeof payload.title !== "string" ||
+    !payload.title.trim() ||
+    typeof payload.organizationName !== "string" ||
+    !payload.organizationName.trim() ||
+    (payload.cause !== null &&
+      typeof payload.cause !== "string") ||
+    (payload.description !== null &&
+      typeof payload.description !== "string") ||
+    typeof payload.currency !== "string" ||
+    payload.currency.trim().toUpperCase() !== "EUR" ||
+    typeof payload.isPublished !== "boolean" ||
+    typeof payload.donationDate !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(payload.donationDate) ||
+    payload.donationDate.startsWith("0000-")
+  ) {
+    return false;
+  }
+
+  const donationDate = new Date(
+    payload.donationDate + "T00:00:00.000Z"
+  );
+
+  if (
+    !Number.isFinite(donationDate.getTime()) ||
+    donationDate.toISOString().slice(0, 10) !==
+      payload.donationDate
+  ) {
+    return false;
+  }
+
+  const expectedAmount = normalizeAmount(payload.amount);
+  const returnedAmount = normalizeAmount(donation.amount);
+
+  const created = normalizeImpactDonationVersion(
+    donation.created_at
+  );
+
+  const updated = normalizeImpactDonationVersion(
+    donation.updated_at
+  );
+
+  return (
+    typeof donation.id === "string" &&
+    donation.id.length === 36 &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(donation.id) &&
+    donation.title === payload.title.trim() &&
+    donation.organization_name ===
+      payload.organizationName.trim() &&
+    donation.cause === normalizeOptional(payload.cause) &&
+    donation.description ===
+      normalizeOptional(payload.description) &&
+    expectedAmount !== null &&
+    returnedAmount !== null &&
+    returnedAmount === expectedAmount &&
+    donation.currency === "EUR" &&
+    donation.donation_date === payload.donationDate &&
+    donation.is_published === payload.isPublished &&
+    created !== null &&
+    updated !== null &&
+    updated >= created
+  );
+}
+
 function verifiedImpactDonationUpdate(result, id, expectedUpdatedAt, isPublished) {
   const expected = normalizeImpactDonationVersion(expectedUpdatedAt);
   const donation = result?.donation;
@@ -1454,6 +1565,9 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
       ? "Updating donation..."
       : "Saving donation...";
 
+  let creationConfirmed = false;
+  let updateConfirmed = false;
+
   try {
     const endpoint = isEditing
       ? "/api/admin-login?action=update-impact-donation"
@@ -1510,6 +1624,18 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
       throw new Error("Update result could not be verified. Your edits are preserved. Review the latest donation before retrying.");
     }
 
+    if (!isEditing && !verifiedImpactDonationCreate(
+      response.status, result, payload
+    )) {
+      throw new Error("Creation result could not be verified. Your form is preserved. Inspect donations before retrying.");
+    }
+
+    if (isEditing) {
+      updateConfirmed = true;
+    } else {
+      creationConfirmed = true;
+    }
+
     impactDonationEditSnapshot = null;
     document.getElementById(
       "editingImpactDonationId"
@@ -1559,17 +1685,36 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
       error
     );
 
-    status.textContent =
-      isEditing
-        ? "Unable to update donation."
-        : "Unable to add donation.";
+    if (isEditing && updateConfirmed) {
+      const message =
+        "Donation update confirmed, but the interface could not be fully updated. Do not retry the update; refresh the page.";
 
-    alert(
-      error.message ||
-      (isEditing
-        ? "Unable to update this donation."
-        : "Unable to add this donation.")
-    );
+      status.textContent = message;
+      alert(message);
+    } else if (isEditing) {
+      status.textContent = "Unable to update donation.";
+
+      alert(
+        error.message ||
+        "Unable to update this donation."
+      );
+    } else if (creationConfirmed) {
+      const message =
+        "Donation creation confirmed, but the interface could not be fully updated. Do not retry the creation; refresh the page.";
+
+      status.textContent = message;
+      alert(message);
+    } else {
+      const message =
+        "Creation not confirmed. Inspect donations before retrying.";
+
+      status.textContent = message;
+
+      alert(
+        message +
+        "\n\nThe donation may already have been saved. Do not retry until you have checked the latest donations. Copy any unsaved form values before refreshing the page."
+      );
+    }
 
   } finally {
     setImpactDonationRequestInProgress(false);
@@ -1956,6 +2101,15 @@ function resetImpactDonationEdit() {
     return;
   }
 
+  // Capture the version shown in the list before confirming deletion.
+  // Keep the original timestamp, including PostgreSQL microseconds.
+  const expectedUpdatedAt = donation.updated_at;
+  const expectedVersion = normalizeImpactDonationVersion(expectedUpdatedAt);
+  if (!expectedVersion) {
+    alert("Donation version unavailable. Preserve any unsaved edits and refresh the page before deleting.");
+    return;
+  }
+
   const confirmed = window.confirm(
     `Delete "${donation.title}" permanently?\n\nThis action cannot be undone.`
   );
@@ -1999,9 +2153,26 @@ function resetImpactDonationEdit() {
         },
         body: JSON.stringify({
           id: donation.id,
+          expectedUpdatedAt,
         }),
       }
     );
+
+    if (response.status === 409) {
+      const message =
+        "Donation changed elsewhere. Your edits have been preserved. Refresh and review the latest version before deleting.";
+      if (status) status.textContent = message;
+      alert("This donation changed elsewhere. Copy any unsaved edits, cancel editing if needed, refresh the page and review the latest version before retrying deletion.");
+      return;
+    }
+
+    if (response.status === 404) {
+      const message =
+        "Donation no longer found. Your edits have been preserved. Refresh and review the list.";
+      if (status) status.textContent = message;
+      alert("This donation no longer exists. Copy any unsaved edits before refreshing the page. Do not retry the deletion.");
+      return;
+    }
 
     const result = await response.json();
 
@@ -2012,7 +2183,12 @@ function resetImpactDonationEdit() {
       );
     }
 
-    if (result?.deletedDonation?.id !== donation.id) {
+    const deletedDonation = result?.deletedDonation;
+    if (
+      deletedDonation?.id !== donation.id ||
+      deletedDonation.title !== donation.title ||
+      normalizeImpactDonationVersion(deletedDonation.updated_at) !== expectedVersion
+    ) {
       throw new Error(
         "Deletion result could not be verified. Your form is preserved. Inspect donations before retrying."
       );
@@ -2048,15 +2224,10 @@ function resetImpactDonationEdit() {
       error
     );
 
-    if (status) {
-      status.textContent =
-        "Unable to delete donation.";
-    }
-
-    alert(
-      error.message ||
-      "Unable to delete this donation."
-    );
+    const message =
+      "Deletion not confirmed. Your edits have been preserved. Inspect donations before retrying.";
+    if (status) status.textContent = message;
+    alert(message);
   } finally {
     setImpactDonationRequestInProgress(false);
   }
@@ -2107,6 +2278,8 @@ async function toggleImpactDonationPublication(id) {
         : "Unpublishing donation...";
   }
 
+  let publicationConfirmed = false;
+
   try {
     const response = await fetch(
       "/api/admin-login?action=update-impact-donation",
@@ -2152,6 +2325,8 @@ async function toggleImpactDonationPublication(id) {
       throw new Error("Update result could not be verified. Review the latest donation before retrying.");
     }
 
+    publicationConfirmed = true;
+
     const refreshed = await loadImpactDonations();
 
     if (!refreshed) {
@@ -2172,6 +2347,18 @@ async function toggleImpactDonationPublication(id) {
     }
 
   } catch (error) {
+    if (publicationConfirmed) {
+      const message =
+        (nextPublishedState
+          ? "Donation publication confirmed"
+          : "Donation unpublication confirmed") +
+        ", but the interface could not be fully updated. Do not retry the publication change. Copy any unsaved edits before refreshing the page.";
+
+      if (status) status.textContent = message;
+      alert(message);
+      return;
+    }
+
     console.error(
       "Impact donation publication update error:",
       error
