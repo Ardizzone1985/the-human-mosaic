@@ -28,8 +28,63 @@ import SponsorModal from "./components/sponsors/SponsorModal.jsx";
 import MuseumIdentity from "./MuseumIdentity.jsx";
 import AvatarModal from "./AvatarModal.jsx";
 import UploadMemoryModal from "./UploadMemoryModal.jsx";
+import { isCheckoutAvailable } from "./checkoutApi.js";
 import museumLogoUrl from "./logo-cropped.png";
 import GalleryWall3DPrototype from "./gallery-v2/GalleryWall3DPrototype.jsx";
+
+// CHECKOUT RETURN HELPERS
+const CHECKOUT_RETURN_KEYS = Object.freeze([
+  "payment", "galleryPayment", "session_id", "slotCode",
+]);
+
+function readPaymentReturn(search, origin) {
+  // URL parameters are navigation hints, never authorization or evidence
+  // of a Stripe payment. The upload wizard verifies the actual reservation.
+  if (!isCheckoutAvailable(origin)) return null;
+  const params = new URLSearchParams(search);
+  if (CHECKOUT_RETURN_KEYS.some(key => params.getAll(key).length > 1)) return null;
+
+  const wizard = params.has("payment");
+  const gallery = params.has("galleryPayment");
+  if (wizard === gallery) return null;
+  const status = params.get(gallery ? "galleryPayment" : "payment");
+  if (status !== "success" && status !== "cancelled") return null;
+
+  const sessionId = params.get("session_id") || "";
+  const slotCode = params.get("slotCode") || "";
+  const validSlotCode = typeof slotCode === "string" &&
+    slotCode.length > 0 && slotCode.length <= 100 &&
+    slotCode === slotCode.trim() && !/[\x00-\x1f\x7f]/.test(slotCode);
+  if (params.has("slotCode") && !validSlotCode) return null;
+
+  // Central API contract: wizard success carries only session_id;
+  // gallery success and either cancel return carry the exact slot code.
+  if (status === "success") {
+    if (sessionId.length > 255 || !/^cs_live_[A-Za-z0-9]+$/.test(sessionId)) return null;
+    if (gallery && !validSlotCode) return null;
+  } else {
+    if (!validSlotCode || params.has("session_id")) return null;
+  }
+
+  return { status, sessionId, slotCode, checkoutFlow: gallery ? "gallery" : "wizard" };
+}
+
+function clearPaymentReturnUrl() {
+  // Clear only navigation parameters after the wizard has handled them.
+  // Never clear sessionStorage, release a slot, or claim payment succeeded.
+  try {
+    const url = new URL(window.location.href);
+    for (const key of CHECKOUT_RETURN_KEYS) url.searchParams.delete(key);
+    const next = `${url.pathname}${url.search}${url.hash}`;
+    const current = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+    if (next !== current) {
+      window.history.replaceState(window.history.state, document.title, next);
+    }
+  } catch {
+    // A history/storage failure cannot change the payment outcome.
+  }
+}
+// END CHECKOUT RETURN HELPERS
 
 function parseSlotCode(slotCode) {
   if (!slotCode) return null;
@@ -446,51 +501,10 @@ export default function App() {
   const [sponsorDialog, setSponsorDialog] = useState(null);
   const [showUploadMemoryModal, setShowUploadMemoryModal] =
   useState(false);
-  const [paymentReturn, setPaymentReturn] =
-  useState(() => {
-    const params = new URLSearchParams(
-      window.location.search
-    );
-
-    const status = params.get("payment");
-
-    if (
-      status !== "success" &&
-      status !== "cancelled"
-    ) {
-      return null;
-    }
-
-    return {
-      status,
-      sessionId:
-        params.get("session_id") || "",
-      slotCode:
-        params.get("slotCode") || "",
-    };
-  });
-  const [galleryPaymentReturn] = useState(() => {
-  const params = new URLSearchParams(
-    window.location.search
+  const [uploadOwnerId, setUploadOwnerId] = useState(null);
+  const [paymentReturn, setPaymentReturn] = useState(() =>
+    readPaymentReturn(window.location.search, window.location.origin)
   );
-
-  const status = params.get("galleryPayment");
-
-  if (
-    status !== "success" &&
-    status !== "cancelled"
-  ) {
-    return null;
-  }
-
-  return {
-  status,
-  sessionId:
-    params.get("session_id") || "",
-  slotCode:
-    params.get("slotCode") || "",
-};
-});
   const [showAvatarModal, setShowAvatarModal] = useState(false);
   const [showCommunityWall, setShowCommunityWall] = useState(false);
 const [savingAvatar, setSavingAvatar] = useState(false);
@@ -539,7 +553,7 @@ closeDialog,
   useEffect(() => {
   if (
     !replacementSubmissionId ||
-    loadingAuth
+    loadingAuth || paymentReturn || showUploadMemoryModal
   ) {
     return;
   }
@@ -615,112 +629,46 @@ closeDialog,
   replacementSubmissionId,
   loadingAuth,
   user?.id,
+  paymentReturn,
+  showUploadMemoryModal,
 ]);
 
+  // CHECKOUT RETURN EFFECT
   useEffect(() => {
-  if (!paymentReturn || loadingAuth) {
-    return;
-  }
+    if (!paymentReturn || loadingAuth || passwordRecovery) return;
 
-  /*
-   * Il pagamento dell'app richiede un utente
-   * autenticato. Normalmente la sessione Supabase
-   * sopravvive al redirect Stripe.
-   */
-  if (!user) {
-    setShowWelcomeGate(false);
-    setAuthMode("login");
-    return;
-  }
-
-  setShowWelcomeGate(false);
-  setShowMuseumIdentity(false);
-  setShowUploadMemoryModal(true);
-}, [paymentReturn, loadingAuth, user]);
-
-  useEffect(() => {
-  if (
-    !galleryPaymentReturn ||
-    galleryPaymentReturn.status !== "cancelled" ||
-    loadingAuth ||
-    !user
-  ) {
-    return;
-  }
-
-  let cancelled = false;
-
-  async function releaseCancelledGallerySlot() {
-    const slotCode = galleryPaymentReturn.slotCode;
-
-    if (!slotCode) {
+    if (!user?.id) {
+      setShowUploadMemoryModal(false);
+      setUploadOwnerId(null);
+      setShowWelcomeGate(false);
+      setAuthMode("login");
       return;
     }
 
-    const { error } = await supabase.rpc(
-      "release_my_app_slot",
-      {
-        p_slot_code: slotCode,
-      }
-    );
-
-    if (cancelled) return;
-
-    if (error) {
-      console.error(
-        "Gallery cancelled reservation release error:",
-        error
-      );
-      return;
-    }
-
-    const cleanUrl = new URL(window.location.href);
-
-    cleanUrl.searchParams.delete("galleryPayment");
-    cleanUrl.searchParams.delete("slotCode");
-
-    window.history.replaceState(
-      {},
-      document.title,
-      `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`
-    );
-  }
-
-  releaseCancelledGallerySlot();
-
-  return () => {
-    cancelled = true;
-  };
-}, [
-  galleryPaymentReturn,
-  loadingAuth,
-  user,
-]);
-
-useEffect(() => {
-  if (
-    !galleryPaymentReturn ||
-    galleryPaymentReturn.status !== "success" ||
-    loadingAuth
-  ) {
-    return;
-  }
-
-  if (!user) {
+    // Both Gallery and wizard returns, including cancellations, are
+    // handled by the same modal. It owns verification and recovery.
+    // No RPC or payment confirmation is performed at the App level.
+    setAuthMode(null);
     setShowWelcomeGate(false);
-    setAuthMode("login");
-    return;
-  }
+    setShowMuseumIdentity(false);
+    setReplacementMemory(null);
+    setUploadOwnerId(user.id);
+    setShowUploadMemoryModal(true);
+  }, [paymentReturn, loadingAuth, user?.id, passwordRecovery]);
+  // END CHECKOUT RETURN EFFECT
 
-  setShowWelcomeGate(false);
-  setShowMuseumIdentity(false);
-  setShowUploadMemoryModal(true);
-}, [
-  galleryPaymentReturn,
-  loadingAuth,
-  user,
-]);
-  
+  // UPLOAD OWNER EFFECT
+  useEffect(() => {
+    if (loadingAuth || paymentReturn || !uploadOwnerId ||
+        uploadOwnerId === user?.id) return;
+    // An external session/account change must not leave the old upload
+    // dialog or replacement data open for another participant.
+    setShowUploadMemoryModal(false);
+    setUploadOwnerId(null);
+    setReplacementMemory(null);
+  }, [loadingAuth, paymentReturn, uploadOwnerId, user?.id]);
+  // END UPLOAD OWNER EFFECT
+
 useEffect(() => {
   setTimeout(() => {
     setFadeIn(true);
@@ -884,25 +832,13 @@ async function handleUseMuseumLogo() {
   }
 }
 
+  // CHECKOUT RETURN HANDLED
   const handlePaymentReturnHandled = useCallback(() => {
-  setPaymentReturn(null);
+    setPaymentReturn(null);
+    clearPaymentReturnUrl();
+  }, []);
+  // END CHECKOUT RETURN HANDLED
 
-  const cleanUrl = new URL(
-    window.location.href
-  );
-
-  cleanUrl.searchParams.delete("payment");
-  cleanUrl.searchParams.delete("galleryPayment");
-  cleanUrl.searchParams.delete("session_id");
-  cleanUrl.searchParams.delete("slotCode");
-
-  window.history.replaceState(
-    {},
-    document.title,
-    `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`
-  );
-}, []);
-  
 const currentRoom =
   roomParam?.toLowerCase() === "identity"
     ? "Identity"
@@ -952,10 +888,17 @@ const isLobby = !currentRoom;
   await logout();
 
   localStorage.removeItem("humanMosaicWelcomeSeen");
-  setAuthMode(null);
-  setShowWelcomeGate(true);
-
-  window.history.replaceState({}, "", "/");
+  setShowUploadMemoryModal(false);
+  setUploadOwnerId(null);
+  setReplacementMemory(null);
+  if (paymentReturn) {
+    setAuthMode("login");
+    setShowWelcomeGate(false);
+  } else {
+    setAuthMode(null);
+    setShowWelcomeGate(true);
+    window.history.replaceState({}, "", "/");
+  }
 }}
     >
       Log out
@@ -1068,7 +1011,10 @@ const isLobby = !currentRoom;
         museumLogoUrl={museumLogoUrl}
   onClose={() => setShowMuseumIdentity(false)}
   onUpload={() => {
+  if (!user?.id || loadingAuth || paymentReturn) return;
   setShowMuseumIdentity(false);
+  setReplacementMemory(null);
+  setUploadOwnerId(user.id);
   setShowUploadMemoryModal(true);
 }}
   onChangeAvatar={() => {
@@ -1096,21 +1042,25 @@ const isLobby = !currentRoom;
 }}
   onLogout={async () => {
     setShowMuseumIdentity(false);
+    setShowUploadMemoryModal(false);
+    setUploadOwnerId(null);
+    setReplacementMemory(null);
     await logout();
   }}
 />
 
       <UploadMemoryModal
-  open={showUploadMemoryModal}
-  paymentReturn={
-  galleryPaymentReturn || paymentReturn
-}
+  key={user?.id ?? "guest"}
+  open={showUploadMemoryModal && Boolean(user?.id) && uploadOwnerId === user.id &&
+    !loadingAuth && !passwordRecovery}
+  paymentReturn={paymentReturn}
   onPaymentReturnHandled={
     handlePaymentReturnHandled
   }
   replacementMemory={replacementMemory}
   onClose={() => {
     setShowUploadMemoryModal(false);
+    setUploadOwnerId(null);
     setReplacementMemory(null);
   }}
 />
@@ -1394,6 +1344,7 @@ handleLike={handleLike}
   }
 }}
   onReplaceImage={(memory) => {
+  if (!user?.id || loadingAuth || paymentReturn || showUploadMemoryModal) return;
   setSelectedPrivateMemory(null);
   setReplacementMemory(memory);
   setReplacementSubmissionId("");
@@ -1412,6 +1363,7 @@ handleLike={handleLike}
     `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`
   );
 
+  setUploadOwnerId(user.id);
   setShowUploadMemoryModal(true);
 }}
 />
