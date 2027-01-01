@@ -5,6 +5,7 @@ import { Text, Html, useTexture } from "@react-three/drei";
 import GalleryWall3D from "./GalleryWall3D";
 import AppDialog from "../components/AppDialog.jsx";
 import { supabase } from "../supabaseClient.js";
+import { getCheckoutApiUrl, isCheckoutAvailable, readCheckoutRedirect } from "../checkoutApi.js";
 import logoImage from "../logo-cropped.png";
 import SponsorPanel from "../components/sponsors/SponsorPanel.jsx";
 import SponsorModal from "../components/sponsors/SponsorModal.jsx";
@@ -571,6 +572,9 @@ export default function GalleryWall3DPrototype({
   const [selectedSponsor, setSelectedSponsor] = useState(null);
   const [reservationCreated, setReservationCreated] = useState(false);
   const [checkoutLoading, setCheckoutLoading] = useState(false);
+  const [checkoutError, setCheckoutError] = useState("");
+  const checkoutBusyRef = useRef(false);
+  const checkoutReservationRef = useRef(null);
   const frontLightTarget = useRef(new THREE.Object3D()).current;
   const leftLightTarget = useRef(new THREE.Object3D()).current;
 const rightLightTarget = useRef(new THREE.Object3D()).current;
@@ -682,6 +686,7 @@ penumbra={1}
   setViewNumber={setViewNumber}
   onEmptySlotClick={setSelectedSlot}
   onPhotoSelect={onPhotoSelect}
+  selectedSlot={selectedSlot}
 />
 
         {/* PREMIUM MUSEUM BASEBOARD */}
@@ -968,112 +973,247 @@ penumbra={1}
 ${selectedSlot?.wall ?? ""} Wall · Section ${selectedSlot?.sectionNumber ?? ""} · View ${selectedSlot?.viewNumber ?? ""}
 Position ${selectedSlot?.slotNumber ?? ""}
 
-Would you like to reserve this position?`
+${checkoutError || "Would you like to reserve this position?"}`
     : "Sign in to reserve this position and become part of The Human Mosaic."
 }
   confirmText={
   user
     ? checkoutLoading
       ? "Opening secure checkout..."
-      : "Continue"
+      : reservationCreated
+        ? "Retry secure checkout"
+        : "Continue"
     : "Login"
 }
-  confirmDisabled={user && checkoutLoading}
+  confirmDisabled={!!user && checkoutLoading}
   cancelText="Close"
   onCancel={async () => {
-  if (user && reservationCreated && selectedSlot?.slotCode) {
-    const { error } = await supabase.rpc("release_my_app_slot", {
-      p_slot_code: selectedSlot.slotCode,
-    });
-
-    if (error) {
-      console.error("Gallery V2 release error:", error);
-      return;
-    }
-  }
-
-    setReservationCreated(false);
-  setSelectedSlot(null);
-}}
-  onConfirm={async () => {
-  if (checkoutLoading) return;
-
-  if (user) {
+    if (checkoutBusyRef.current) return;
+    checkoutBusyRef.current = true;
     setCheckoutLoading(true);
+    try {
+      const attempt = checkoutReservationRef.current;
+      // Only a positively identified NEW reservation, before any checkout
+      // request, may be released here. The RPC checks registry and ledger
+      // under the slot lock, even if another tab has started checkout.
+      if (
+        attempt &&
+        attempt.userId === user?.id &&
+        attempt.slotCode === selectedSlot?.slotCode &&
+        attempt.reservationStatus === "reserved" &&
+        !attempt.checkoutAttempted
+      ) {
+        getCheckoutApiUrl("create");
+        const { data, error } = await supabase.rpc(
+          "release_unregistered_checkout_slot",
+          {
+            p_slot_code: attempt.slotCode,
+            p_reservation_id: attempt.reservationId,
+          }
+        );
+        if (error || data !== true) {
+          throw new Error("Reservation release could not be confirmed.");
+        }
+      }
+      // Never erase recovery state or release after an uncertain checkout.
+      checkoutReservationRef.current = null;
+      setReservationCreated(false);
+      setCheckoutError("");
+      setSelectedSlot(null);
+    } catch {
+      setCheckoutError(
+        "The reservation could not be safely released. Retry this same position or close the museum and recover your checkout later."
+      );
+    } finally {
+      checkoutBusyRef.current = false;
+      setCheckoutLoading(false);
+    }
+  }}
+  onConfirm={async () => {
+    if (checkoutBusyRef.current) return;
 
-    const slotCode = selectedSlot?.slotCode;
-    const checkoutWall = `${selectedSlot?.wall} Wall`;
-const checkoutSection = `S${selectedSlot?.sectionNumber}`;
-const checkoutSpot = String(selectedSlot?.slotNumber);
-
-    if (!slotCode) {
-      console.error("Gallery V2: missing slotCode");
+    if (!user) {
+      checkoutReservationRef.current = null;
+      setReservationCreated(false);
+      setCheckoutError("");
+      setSelectedSlot(null);
+      onLoginRequest?.();
       return;
     }
 
-    const { data, error } = await supabase.rpc("reserve_app_slot", {
-      p_slot_code: slotCode,
-    });
+    checkoutBusyRef.current = true;
+    setCheckoutLoading(true);
+    setCheckoutError("");
+    let redirecting = false;
+    let message = "Unable to open secure checkout. Retry this same position; do not make a new payment while its status is uncertain.";
 
-    if (error) {
-      console.error("Gallery V2 reservation error:", error);
-      return;
+    try {
+      // Preview/local must not reserve a LIVE slot or contact checkout.
+      if (!isCheckoutAvailable()) {
+        message = "Secure checkout is unavailable in this environment. Please use the official museum.";
+        throw new Error("Checkout origin blocked");
+      }
+      const endpoint = getCheckoutApiUrl("create");
+      const slotCode = selectedSlot?.slotCode;
+      const checkoutWall = `${selectedSlot?.wall} Wall`;
+      const checkoutSection = `S${selectedSlot?.sectionNumber}`;
+      const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+      if (typeof slotCode !== "string" || !slotCode || !uuid.test(user.id || "")) {
+        throw new Error("Missing checkout identity");
+      }
+
+      const { data: { session } = {}, error: sessionError } =
+        await supabase.auth.getSession();
+      if (sessionError || !session?.access_token || session.user?.id !== user.id) {
+        message = "Please sign in again before continuing.";
+        throw new Error("Checkout identity changed");
+      }
+
+      const matchesPosition = (state) =>
+        state?.userId === user.id &&
+        state.slotCode === slotCode &&
+        state.room === room &&
+        state.wall === checkoutWall &&
+        state.section === checkoutSection &&
+        state.checkoutFlow === "gallery" &&
+        uuid.test(state.reservationId || "") &&
+        /^R\d+-C\d+$/.test(state.spot || "");
+
+      // Retain a pending same-tab recovery record instead of overwriting it
+      // with another position or a different checkout flow. The backend,
+      // not sessionStorage, remains the authority for reservation ownership.
+      const storageKey = "thm_app_checkout";
+      const raw = sessionStorage.getItem(storageKey);
+      const saved = raw ? JSON.parse(raw) : null;
+      const now = Date.now();
+      const savedIsRecent = saved &&
+        (!Number.isSafeInteger(saved.savedAt) ||
+          saved.savedAt > now ||
+          now - saved.savedAt < 35 * 60 * 1000 ||
+          (Number.isSafeInteger(saved.expiresAt) && saved.expiresAt * 1000 > now));
+
+      if (savedIsRecent && !matchesPosition(saved)) {
+        message = "Another checkout or memory upload is waiting for recovery. Complete it before choosing a new position.";
+        throw new Error("Prior checkout recovery required");
+      }
+
+      let attempt = checkoutReservationRef.current;
+      if (attempt && !matchesPosition(attempt)) {
+        throw new Error("Checkout position changed");
+      }
+
+      if (!attempt) {
+        const { data, error } = await supabase.rpc("reserve_checkout_slot", {
+          p_slot_code: slotCode,
+        });
+        if (error || !Array.isArray(data) || data.length !== 1) {
+          throw new Error("Reservation was not confirmed");
+        }
+        const reserved = data[0];
+        if (
+          !["reserved", "existing"].includes(reserved?.reservation_status) ||
+          reserved.status !== "reserved" ||
+          reserved.reserved_by !== user.id ||
+          reserved.slot_code !== slotCode ||
+          reserved.room !== room ||
+          reserved.wall !== checkoutWall ||
+          reserved.section !== checkoutSection ||
+          !uuid.test(reserved.reservation_id || "") ||
+          !Number.isSafeInteger(reserved.row_number) || reserved.row_number < 0 ||
+          !Number.isSafeInteger(reserved.col_number) || reserved.col_number < 0 ||
+          reserved.spot !== `R${reserved.row_number}-C${reserved.col_number}`
+        ) {
+          throw new Error("Reservation identity mismatch");
+        }
+        const resumed = savedIsRecent && matchesPosition(saved);
+        if (resumed && saved.reservationId !== reserved.reservation_id) {
+          throw new Error("Previous reservation changed");
+        }
+        attempt = {
+          userId: user.id,
+          room: reserved.room,
+          wall: reserved.wall,
+          section: reserved.section,
+          spot: reserved.spot,
+          slotCode: reserved.slot_code,
+          reservationId: reserved.reservation_id,
+          reservationStatus: reserved.reservation_status,
+          checkoutFlow: "gallery",
+          // Do not extend the recovery window on retries.
+          savedAt: resumed && Number.isSafeInteger(saved.savedAt)
+            ? saved.savedAt
+            : now,
+          checkoutAttempted: Boolean(
+            reserved.reservation_status === "existing" ||
+            (resumed && saved.checkoutAttempted)
+          ),
+          ...(resumed && saved.sessionId ? { sessionId: saved.sessionId } : {}),
+          ...(resumed && saved.checkoutId ? { checkoutId: saved.checkoutId } : {}),
+          ...(resumed && saved.expiresAt ? { expiresAt: saved.expiresAt } : {}),
+        };
+        checkoutReservationRef.current = attempt;
+        setReservationCreated(true);
+      }
+
+      if (savedIsRecent && saved.reservationId !== attempt.reservationId) {
+        throw new Error("Stored reservation changed");
+      }
+
+      // Persist before the request. If storage is unavailable, no checkout
+      // request is sent. Once attempted, retain the exact ID even on errors.
+      const attempted = { ...attempt, checkoutAttempted: true };
+      sessionStorage.setItem(storageKey, JSON.stringify(attempted));
+      checkoutReservationRef.current = attempted;
+
+      const response = await fetch(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${session.access_token}`,
+        },
+        body: JSON.stringify({
+          room: attempted.room,
+          wall: attempted.wall,
+          section: attempted.section,
+          spot: attempted.spot,
+          slotCode: attempted.slotCode,
+          reservationId: attempted.reservationId,
+          checkoutFlow: "gallery",
+        }),
+      });
+      if (!response.ok) throw new Error("Checkout request not confirmed");
+      const result = await response.json();
+      const redirect = readCheckoutRedirect(result);
+      if (
+        result.reservationId !== attempted.reservationId ||
+        result.checkoutFlow !== "gallery" ||
+        !uuid.test(result.checkoutId || "") ||
+        (attempted.checkoutId && attempted.checkoutId !== result.checkoutId) ||
+        (attempted.sessionId && attempted.sessionId !== redirect.sessionId)
+      ) {
+        throw new Error("Checkout response identity mismatch");
+      }
+
+      const completed = {
+        ...attempted,
+        checkoutId: result.checkoutId,
+        sessionId: redirect.sessionId,
+        expiresAt: redirect.expiresAt,
+      };
+      sessionStorage.setItem(storageKey, JSON.stringify(completed));
+      checkoutReservationRef.current = completed;
+      window.location.assign(redirect.url);
+      redirecting = true;
+    } catch {
+      setCheckoutError(message);
+    } finally {
+      if (!redirecting) {
+        checkoutBusyRef.current = false;
+        setCheckoutLoading(false);
+      }
     }
-
-    setReservationCreated(true);
-
-const {
-  data: { session },
-} = await supabase.auth.getSession();
-
-const accessToken = session?.access_token;
-
-if (!accessToken) {
-  console.error("Gallery V2 checkout: missing access token");
-  return;
-}
-
-const response = await fetch("/api/create-app-checkout-session", {
-  method: "POST",
-  headers: {
-    "Content-Type": "application/json",
-    Authorization: `Bearer ${accessToken}`,
-  },
-  body: JSON.stringify({
-    room,
-    wall: checkoutWall,
-    section: checkoutSection,
-    spot: checkoutSpot,
-    slotCode,
-  }),
-});
-
-const checkoutData = await response.json();
-
-if (!response.ok || !checkoutData?.url) {
-  console.error("Gallery V2 checkout error:", checkoutData);
-  return;
-}
-
-sessionStorage.setItem(
-  "thm_app_checkout",
-  JSON.stringify({
-    room,
-    wall: checkoutWall,
-    section: checkoutSection,
-    spot: checkoutSpot,
-    slotCode,
-    sessionId: checkoutData.sessionId || "",
-  })
-);
-
-window.location.href = checkoutData.url;
-return;
-  }
-
-  setSelectedSlot(null);
-  onLoginRequest?.();
-}}
+  }}
 />
 
       <SponsorModal

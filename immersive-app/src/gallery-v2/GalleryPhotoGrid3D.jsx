@@ -25,6 +25,7 @@ export default function GalleryPhotoGrid3D({
   viewNumber,
   onEmptySlotClick,
   onPhotoSelect,
+  selectedSlot = null,
 }) {
   
   const SLOTS_PER_VIEW = 120;
@@ -34,7 +35,6 @@ export default function GalleryPhotoGrid3D({
   const scope = `${room}|${wall}|${sectionNumber}|${viewNumber}`;
   const [submissionResult, setSubmissionResult] = useState({ scope: null, data: [] });
   const [slotResult, setSlotResult] = useState({ scope: null, data: [], error: null });
-  const [selectedSlot, setSelectedSlot] = useState(null);
   const submissions = submissionResult.scope === scope ? submissionResult.data : [];
   const slots = slotResult.scope === scope ? slotResult.data : [];
   const slotsLoaded = slotResult.scope === scope;
@@ -55,16 +55,15 @@ useEffect(() => {
         ? "Right Wall"
         : wall;
 
-    const { data, error } = await supabase
-      .from("submissions")
-      .select(
-  "id, submission_id, room, wall, spot, slot_code, image_url, image_file_name, country, note, likes_count, views_count, comments_count, section_number, view_number, approval_status"
-)
-      .eq("room", room)
-      .eq("wall", wallName)
-      .eq("section_number", sectionNumber)
-      .eq("view_number", viewNumber)
-      .eq("approval_status", "approved");
+    const { data, error } = await supabase.rpc(
+  "get_gallery_view_photos",
+  {
+    p_room: room,
+    p_wall: wallName,
+    p_section_number: sectionNumber,
+    p_view_number: viewNumber,
+  }
+);
 
     if (error) {
       console.error("Gallery V2 submissions error:", error);
@@ -273,7 +272,6 @@ const slotData = {
   slotCode: expectedSlotCode,
 };
 
-setSelectedSlot(slotData);
 onEmptySlotClick?.(slotData);
     
 console.log("Gallery V2 empty slot selected:", slotData);

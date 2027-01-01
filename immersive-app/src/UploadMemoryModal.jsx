@@ -4,6 +4,7 @@ import {
   useState,
 } from "react";
 import { supabase } from "./supabaseClient.js";
+import { getCheckoutApiUrl, isCheckoutAvailable, readCheckoutRedirect } from "./checkoutApi.js";
 import StepChooseRoom from "./upload/StepChooseRoom.jsx";
 import StepChooseWall from "./upload/StepChooseWall.jsx";
 import StepChooseSpot from "./upload/StepChooseSpot.jsx";
@@ -80,7 +81,119 @@ const WALL_SECTIONS = {
   "Right Wall": ["R1", "R2", "R3", "R4", "R5", "R6"],
 };
 
-const HOLD_MINUTES = 15;
+const HOLD_MINUTES = 35;
+
+// CHECKOUT HELPERS
+const CHECKOUT_STORAGE_KEY = "thm_app_checkout";
+const CHECKOUT_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function readStoredCheckout() {
+  const raw = sessionStorage.getItem(CHECKOUT_STORAGE_KEY);
+  return raw ? JSON.parse(raw) : null;
+}
+
+function isCheckoutIdentity(state, userId) {
+  return Boolean(state &&
+    CHECKOUT_UUID.test(userId || "") &&
+    state.userId === userId &&
+    ["gallery", "wizard"].includes(state.checkoutFlow) &&
+    CHECKOUT_UUID.test(state.reservationId || "") &&
+    ["Identity", "Love", "Creativity"].includes(state.room) &&
+    typeof state.wall === "string" && state.wall &&
+    typeof state.section === "string" && state.section &&
+    typeof state.slotCode === "string" && state.slotCode &&
+    typeof state.spot === "string" && /^R\d+-C\d+$/.test(state.spot));
+}
+
+function sameCheckoutIdentity(a, b) {
+  return Boolean(a && b && ["userId", "reservationId", "room", "wall",
+    "section", "spot", "slotCode", "checkoutFlow"].every(key => a[key] === b[key]));
+}
+
+function isRecentCheckout(state, now = Date.now()) {
+  return Boolean(state && (
+    !Number.isSafeInteger(state.savedAt) || state.savedAt > now ||
+    now - state.savedAt < HOLD_MINUTES * 60 * 1000 ||
+    (Number.isSafeInteger(state.expiresAt) && state.expiresAt * 1000 > now)
+  ));
+}
+
+function canReplaceCheckout(saved, attempt) {
+  return !isRecentCheckout(saved) || sameCheckoutIdentity(saved, attempt);
+}
+
+function persistCheckout(attempt) {
+  sessionStorage.setItem(CHECKOUT_STORAGE_KEY, JSON.stringify(attempt));
+}
+
+// Storage is a recovery hint only. Old, incomplete or other-account records
+// cannot authorize a checkout, release, or payment confirmation.
+function removeExactCheckout(attempt) {
+  try {
+    const saved = readStoredCheckout();
+    if (sameCheckoutIdentity(saved, attempt)) {
+      sessionStorage.removeItem(CHECKOUT_STORAGE_KEY);
+    }
+  } catch {
+    // Cleanup failure cannot undo an already-confirmed server operation.
+  }
+}
+
+function removeSubmittedCheckout(attempt, paidSlot, userId, slotCode) {
+  if (isCheckoutIdentity(attempt, userId) && attempt.slotCode === slotCode) {
+    removeExactCheckout(attempt);
+    return;
+  }
+  // Old app builds stored paid recovery without a reservation UUID. Clear
+  // only that exact legacy hint after an authoritative paid row was uploaded.
+  if (!isPaidSlot(paidSlot) || paidSlot.slot_code !== slotCode) return;
+  try {
+    const saved = readStoredCheckout();
+    if (saved && !saved.reservationId && !saved.checkoutId &&
+        (!saved.userId || saved.userId === userId) &&
+        saved.slotCode === slotCode && saved.room === paidSlot.room &&
+        saved.wall === paidSlot.wall && saved.section === paidSlot.section &&
+        saved.spot === paidSlot.spot) {
+      sessionStorage.removeItem(CHECKOUT_STORAGE_KEY);
+    }
+  } catch {
+    // Successful submission remains successful if local storage is unavailable.
+  }
+}
+
+function checkoutFromReservation(rows, choice, userId, now = Date.now()) {
+  const row = Array.isArray(rows) && rows.length === 1 ? rows[0] : null;
+  if (!row || !["reserved", "existing"].includes(row.reservation_status) ||
+      row.status !== "reserved" || row.reserved_by !== userId ||
+      !CHECKOUT_UUID.test(userId || "") ||
+      !CHECKOUT_UUID.test(row.reservation_id || "") ||
+      row.slot_code !== choice.slotCode || row.room !== choice.room ||
+      row.wall !== choice.wall || row.section !== choice.section ||
+      !Number.isSafeInteger(row.row_number) || row.row_number < 0 ||
+      !Number.isSafeInteger(row.col_number) || row.col_number < 0 ||
+      row.spot !== `R${row.row_number}-C${row.col_number}`) {
+    throw new Error("Reservation identity mismatch");
+  }
+  return {
+    userId, reservationId: row.reservation_id, room: row.room, wall: row.wall,
+    section: row.section, spot: row.spot, slotCode: row.slot_code,
+    checkoutFlow: "wizard", reservationStatus: row.reservation_status,
+    checkoutAttempted: row.reservation_status === "existing", savedAt: now,
+  };
+}
+
+function isPaidSlot(row) {
+  return Boolean(row && row.status === "reserved" && row.payment_confirmed === true &&
+    ["Identity", "Love", "Creativity"].includes(row.room) &&
+    typeof row.wall === "string" && row.wall &&
+    typeof row.section === "string" && row.section &&
+    typeof row.slot_code === "string" && row.slot_code &&
+    Number.isSafeInteger(row.row_number) && row.row_number >= 0 &&
+    Number.isSafeInteger(row.col_number) && row.col_number >= 0 &&
+    row.spot === `R${row.row_number}-C${row.col_number}`);
+}
+
+// END CHECKOUT HELPERS
 
 function createSafeImageFileName(originalName) {
   const extension =
@@ -155,6 +268,20 @@ const [submittedMemory, setSubmittedMemory] =
   Boolean(replacementMemory);
 
 const paymentReturnHandledRef = useRef(false);
+const checkoutAttemptRef = useRef(null);
+const checkoutOperationRef = useRef(false);
+const checkoutRecoveryBusyRef = useRef(false);
+const checkoutRecoveryBlockedRef = useRef(false);
+const checkoutVerificationRequiredRef = useRef(false);
+
+  function restoreCheckoutState(checkoutState) {
+    setSelectedRoom(checkoutState.room);
+    setSelectedWall(checkoutState.wall);
+    setSelectedSection(checkoutState.section);
+    setSelectedSpot(checkoutState.spot);
+    setSelectedSlotCode(checkoutState.slotCode);
+    setReservedSlotCode(checkoutState.slotCode);
+  }
 
   useEffect(() => {
     if (!open) {
@@ -185,6 +312,11 @@ setRecoveredPaidSlot(null);
       setIsSubmittingMemory(false);
 setSubmittedMemory(null);
 paymentReturnHandledRef.current = false;
+checkoutAttemptRef.current = null;
+checkoutOperationRef.current = false;
+checkoutRecoveryBusyRef.current = false;
+checkoutRecoveryBlockedRef.current = false;
+checkoutVerificationRequiredRef.current = false;
       
     }
   }, [open]);
@@ -224,398 +356,211 @@ paymentReturnHandledRef.current = false;
   };
 }, [previewUrl]);
 
+  // CHECKOUT RETURN EFFECT
   useEffect(() => {
-  if (
-  !open ||
-  isReplacement ||
-  !paymentReturn ||
-  paymentReturnHandledRef.current
-) {
-  return;
-}
+    if (!open || isReplacement || !paymentReturn ||
+        paymentReturnHandledRef.current) return;
 
-  paymentReturnHandledRef.current = true;
-
-  let cancelled = false;
-  let retryTimer = null;
-
-  function cleanPaymentReturn() {
-    onPaymentReturnHandled?.();
-  }
-
-  function readCheckoutState() {
-    try {
-      const rawState = sessionStorage.getItem(
-        "thm_app_checkout"
-      );
-
-      if (!rawState) {
-        return null;
-      }
-
-      const parsedState = JSON.parse(rawState);
-
-      if (
-        !parsedState?.room ||
-        !parsedState?.wall ||
-        !parsedState?.section ||
-        !parsedState?.spot ||
-        !parsedState?.slotCode
-      ) {
-        return null;
-      }
-
-      return parsedState;
-    } catch (error) {
-      console.error(
-        "Read checkout state error:",
-        error
-      );
-
-      return null;
-    }
-  }
-
-  function restoreCheckoutState(checkoutState) {
-    setSelectedRoom(checkoutState.room);
-    setSelectedWall(checkoutState.wall);
-    setSelectedSection(checkoutState.section);
-    setSelectedSpot(checkoutState.spot);
-    setSelectedSlotCode(checkoutState.slotCode);
-    setReservedSlotCode(checkoutState.slotCode);
-  }
-
-  async function handleCancelledPayment(
-    checkoutState
-  ) {
-    setPaymentError("");
-    setReservationError("");
-    setFlowNotice("");
-
-    const slotCode =
-      paymentReturn.slotCode ||
-      checkoutState?.slotCode ||
-      "";
-
-    if (!checkoutState || !slotCode) {
-      sessionStorage.removeItem(
-        "thm_app_checkout"
-      );
-
-      cleanPaymentReturn();
-
-      setReservationError(
-        "The cancelled payment could not be restored. Please choose your position again."
-      );
-
-      setCurrentStep(1);
-      return;
-    }
-
-    restoreCheckoutState(checkoutState);
-
-    const { data, error } = await supabase.rpc(
-      "release_my_app_slot",
-      {
-        p_slot_code: slotCode,
-      }
-    );
-
-    if (cancelled) return;
-
-    sessionStorage.removeItem(
-      "thm_app_checkout"
-    );
-
-    cleanPaymentReturn();
-
-    setReservedSlotCode(null);
-    setSelectedSlotCode(null);
-    setSelectedSpot(null);
-    setPaymentConfirmed(false);
-    setCurrentStep(3);
-
-    if (error) {
-      console.error(
-        "Release cancelled payment slot error:",
-        error
-      );
-
-      setReservationError(
-        "Payment was cancelled, but the reserved position could not be released automatically. Please try again."
-      );
-
-      return;
-    }
-
-    if (data !== true) {
-  setFlowNotice(
-    "Payment was cancelled. The position is no longer reserved and you may choose another available spot."
-  );
-
-  return;
-}
-
-    setFlowNotice(
-  "Payment was cancelled. Your position has been released and you may choose another available spot."
-);
-  }
-
-  async function verifySuccessfulPayment(
-    checkoutState,
-    attempt = 1
-  ) {
+    let cancelled = false;
+    let retryTimer = null;
+    checkoutRecoveryBusyRef.current = true;
+    checkoutRecoveryBlockedRef.current = true;
+    checkoutVerificationRequiredRef.current = paymentReturn.status === "success";
     setIsVerifyingPayment(true);
-    setPaymentError("");
-    setReservationError("");
+    setPaymentConfirmed(false);
 
-    try {
-      if (
-        !checkoutState ||
-        !paymentReturn.sessionId
-      ) {
-        throw new Error(
-          "The payment information could not be restored. Please contact The Human Mosaic before trying another payment."
-        );
-      }
+    function finish() {
+      if (cancelled) return;
+      paymentReturnHandledRef.current = true;
+      checkoutRecoveryBusyRef.current = false;
+      setIsVerifyingPayment(false);
+      onPaymentReturnHandled?.();
+    }
 
-      restoreCheckoutState(checkoutState);
+    async function processReturn(attemptNumber = 1) {
+      let message = "We could not confirm the payment status. Do not make a new payment; reopen the museum to recover your position.";
+      try {
+        const endpoint = getCheckoutApiUrl("verify");
+        const saved = readStoredCheckout();
+        const { data: { session } = {}, error } = await supabase.auth.getSession();
+        if (cancelled) return;
+        if (error || !session?.access_token || !CHECKOUT_UUID.test(session.user?.id || "")) {
+          message = "Please sign in again to recover your checkout.";
+          throw new Error("Authentication required");
+        }
+        if (!isCheckoutIdentity(saved, session.user.id) ||
+            (paymentReturn.slotCode && paymentReturn.slotCode !== saved.slotCode) ||
+            (paymentReturn.sessionId && saved.sessionId !== paymentReturn.sessionId)) {
+          throw new Error("Return identity mismatch");
+        }
+        // A return URL is not proof of cancellation or successful payment.
+        const attempt = { ...saved, checkoutAttempted: true,
+          verifyOnly: saved.verifyOnly === true || paymentReturn.status === "success" };
+        checkoutAttemptRef.current = attempt;
+        checkoutVerificationRequiredRef.current = attempt.verifyOnly;
+        try { persistCheckout(attempt); } catch { /* Read-only verification may continue. */ }
+        restoreCheckoutState(attempt);
+        setCurrentStep(4);
+        if (paymentReturn.status === "cancelled") {
+          setPaymentError("Checkout was interrupted. The position has not been released. Retry the same checkout only if you have not paid, or close and recover your payment.");
+          finish();
+          return;
+        }
+        if (paymentReturn.status !== "success" ||
+            typeof saved.sessionId !== "string" ||
+            !/^cs_live_[A-Za-z0-9]+$/.test(saved.sessionId) ||
+            saved.sessionId !== paymentReturn.sessionId ||
+            !CHECKOUT_UUID.test(saved.checkoutId || "")) {
+          throw new Error("Invalid checkout return");
+        }
 
-      const {
-        data: { session },
-        error: sessionError,
-      } = await supabase.auth.getSession();
-
-      if (
-        sessionError ||
-        !session?.access_token ||
-        !session?.user
-      ) {
-        throw new Error(
-          "Your login session has expired. Please sign in again to verify the payment."
-        );
-      }
-
-      if (
-        checkoutState.userId &&
-        checkoutState.userId !== session.user.id
-      ) {
-        throw new Error(
-          "This payment belongs to another user account."
-        );
-      }
-
-      const response = await fetch(
-        "https://www.thehumanmosaic.art/api/verify-payment",
-        {
+        const response = await fetch(endpoint, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            Authorization:
-              `Bearer ${session.access_token}`,
+            Authorization: `Bearer ${session.access_token}`,
           },
-          body: JSON.stringify({
-            session_id:
-              paymentReturn.sessionId,
-            slotCode:
-              checkoutState.slotCode,
-          }),
-        }
-      );
+          body: JSON.stringify({ session_id: saved.sessionId, slotCode: saved.slotCode }),
+        });
+        const result = await response.json().catch(() => ({}));
+        if (cancelled) return;
 
-      const result = await response
-        .json()
-        .catch(() => ({}));
-
-      if (cancelled) return;
-
-      /*
-       * Stripe ha ricevuto il pagamento, ma il webhook
-       * potrebbe impiegare qualche secondo ad aggiornare
-       * lo slot in Supabase.
-       */
-      if (
-        response.status === 202 &&
-        result.webhookPending === true
-      ) {
-        if (attempt >= 6) {
-          throw new Error(
-            "Your payment was received, but final confirmation is taking longer than expected. Please wait a moment and reopen the app."
-          );
+        if (response.status === 202 && result.webhookPending === true &&
+            result.paymentConfirmed === false && result.success === false) {
+          if (attemptNumber >= 6) {
+            message = "Final payment confirmation is still pending. Please wait and reopen the museum; do not make a new payment.";
+            throw new Error("Confirmation pending");
+          }
+          retryTimer = window.setTimeout(() => processReturn(attemptNumber + 1), 2000);
+          return;
         }
 
-        retryTimer = window.setTimeout(() => {
-          verifySuccessfulPayment(
-            checkoutState,
-            attempt + 1
-          );
-        }, 2000);
+        if (response.status !== 200 || !response.ok ||
+            result.success !== true || result.paymentConfirmed !== true ||
+            result.sessionId !== saved.sessionId ||
+            result.slot?.status !== "reserved" ||
+            result.slot.slotCode !== saved.slotCode ||
+            result.slot.room !== saved.room || result.slot.wall !== saved.wall ||
+            result.slot.section !== saved.section ||
+            !Number.isFinite(Date.parse(result.slot.paymentConfirmedAt))) {
+          throw new Error("Payment verification mismatch");
+        }
 
-        return;
+        const { data: paidRows, error: paidError } = await supabase.rpc("get_my_pending_paid_slots");
+        if (cancelled) return;
+        const paid = Array.isArray(paidRows) && paidRows.find(row =>
+          isPaidSlot(row) && row.slot_code === saved.slotCode &&
+          row.room === saved.room && row.wall === saved.wall && row.section === saved.section);
+        if (paidError || !paid || paid.spot !== saved.spot) throw new Error("Paid slot mismatch");
+        restoreCheckoutState({ ...saved, spot: paid.spot });
+        setPaymentConfirmed(true);
+        setCurrentStep(5);
+        setPaymentError("");
+        setReservationError("");
+        finish();
+      } catch {
+        if (cancelled) return;
+        setPaymentConfirmed(false);
+        setCurrentStep(4);
+        setPaymentError(message);
+        // Keep the original recovery record; never release or clear it.
+        finish();
       }
-
-      if (!response.ok) {
-        throw new Error(
-          result.error ||
-            "The payment could not be verified."
-        );
-      }
-
-      if (
-        result.success !== true ||
-        result.paymentConfirmed !== true
-      ) {
-        throw new Error(
-          "The payment has not yet been confirmed."
-        );
-      }
-
-      setPaymentConfirmed(true);
-      setReservedSlotCode(
-        checkoutState.slotCode
-      );
-      setSelectedSlotCode(
-        checkoutState.slotCode
-      );
-      setCurrentStep(5);
-      setIsVerifyingPayment(false);
-      setPaymentError("");
-
-      /*
-       * Non cancelliamo ancora thm_app_checkout:
-       * servirà nel prossimo step finché l'upload non
-       * sarà stato completato con successo.
-       */
-      cleanPaymentReturn();
-    } catch (error) {
-      if (cancelled) return;
-
-      console.error(
-        "Verify returned payment error:",
-        error
-      );
-
-      setIsVerifyingPayment(false);
-      setPaymentConfirmed(false);
-
-      setPaymentError(
-        error.message ||
-          "The payment could not be verified. Please try again."
-      );
-
-      /*
-       * Mostriamo lo Step Payment con l'errore,
-       * senza liberare lo slot e senza permettere
-       * un secondo pagamento alla cieca.
-       */
-      setCurrentStep(4);
-      cleanPaymentReturn();
     }
-  }
 
-  const checkoutState = readCheckoutState();
+    processReturn();
+    return () => {
+      cancelled = true;
+      checkoutRecoveryBusyRef.current = false;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+    };
+  }, [open, paymentReturn, onPaymentReturnHandled, isReplacement]);
 
-  if (paymentReturn.status === "cancelled") {
-    handleCancelledPayment(checkoutState);
-  } else if (
-    paymentReturn.status === "success"
-  ) {
-    verifySuccessfulPayment(checkoutState);
-  }
-
-  return () => {
-    cancelled = true;
-
-    if (retryTimer) {
-      window.clearTimeout(retryTimer);
-    }
-  };
-}, [
-  open,
-  paymentReturn,
-  onPaymentReturnHandled,
-  isReplacement,
-]);
-
+  // CHECKOUT RECOVERY EFFECT
   useEffect(() => {
-  if (
-    !open ||
-    isReplacement ||
-    paymentReturn ||
-    paymentReturnHandledRef.current
-  ) {
-    return;
-  }
+    if (!open || isReplacement || paymentReturn ||
+        paymentReturnHandledRef.current) return;
 
-  let cancelled = false;
-
-  async function recoverPendingPaidSlot() {
+    let cancelled = false;
+    checkoutRecoveryBusyRef.current = true;
+    checkoutRecoveryBlockedRef.current = true;
     setIsRecoveringPaidSlot(true);
+    async function recoverPendingPaidSlot() {
+      try {
+        // Also block the paid-upload recovery path in local/preview builds.
+        if (!isCheckoutAvailable()) { checkoutRecoveryBlockedRef.current = false; return; }
+        const { data: { session } = {}, error: authError } = await supabase.auth.getSession();
+        if (cancelled) return;
+        if (authError || !session?.access_token || !CHECKOUT_UUID.test(session.user?.id || "")) {
+          throw new Error("Authentication required");
+        }
+        let saved = null;
+        let storageReadable = true;
+        try { saved = readStoredCheckout(); } catch { storageReadable = false; }
 
-    const { data, error } = await supabase.rpc(
-      "get_my_pending_paid_slots"
-    );
-
-    if (cancelled) return;
-
-    setIsRecoveringPaidSlot(false);
-
-    if (error) {
-      console.error(
-        "Recover pending paid slot error:",
-        error
-      );
-      return;
+        const { data, error } = await supabase.rpc("get_my_pending_paid_slots");
+        if (cancelled) return;
+        if (error || !Array.isArray(data)) throw new Error("Recovery unavailable");
+        // Scope is enforced by the authenticated DB RPC; the browser's
+        // sessionStorage is never sufficient to confirm a payment.
+        const paid = data.filter(isPaidSlot);
+        const paidSlot = paid.find(row =>
+          isCheckoutIdentity(saved, session.user.id) && row.slot_code === saved.slotCode
+        ) || paid[0];
+        if (paidSlot) {
+          if (isCheckoutIdentity(saved, session.user.id) &&
+              saved.slotCode === paidSlot.slot_code &&
+              saved.room === paidSlot.room && saved.wall === paidSlot.wall &&
+              saved.section === paidSlot.section && saved.spot === paidSlot.spot) {
+            checkoutAttemptRef.current = { ...saved, checkoutAttempted: true };
+          }
+          setRecoveredPaidSlot(paidSlot);
+          restoreCheckoutState({
+            room: paidSlot.room, wall: paidSlot.wall, section: paidSlot.section,
+            spot: paidSlot.spot, slotCode: paidSlot.slot_code,
+          });
+          setPaymentConfirmed(true);
+          setCurrentStep(5);
+          setFlowNotice("Welcome back. Your purchased position is waiting for the memory upload.");
+          return;
+        }
+        if (storageReadable && isRecentCheckout(saved)) {
+          if (!isCheckoutIdentity(saved, session.user.id)) {
+            setReservationError("An existing checkout needs recovery. Please contact The Human Mosaic before starting another payment.");
+            return;
+          }
+          // No paid slot yet. Reopen the exact existing attempt, rather
+          // than reserve another position. A recovered attempt is never
+          // eligible for automatic release.
+          const attempt = { ...saved, checkoutAttempted: true };
+          checkoutAttemptRef.current = attempt;
+          checkoutVerificationRequiredRef.current = attempt.verifyOnly === true;
+          restoreCheckoutState(attempt);
+          setCurrentStep(4);
+          setPaymentError(attempt.verifyOnly
+            ? "Final payment verification is pending. Reopen the museum to recover your paid position; do not make another payment."
+            : "A previous checkout is waiting for you. Continue only if you have not completed the payment.");
+        } else if (!storageReadable) {
+          setReservationError("Checkout recovery storage is unavailable. Please contact support before starting another payment.");
+        } else {
+          checkoutRecoveryBlockedRef.current = false;
+        }
+      } catch {
+        if (!cancelled) setReservationError("Your previous purchases could not be checked. Close and reopen the upload window before starting a new payment.");
+      } finally {
+        if (!cancelled) {
+          checkoutRecoveryBusyRef.current = false;
+          setIsRecoveringPaidSlot(false);
+        }
+      }
     }
 
-    const paidSlots = Array.isArray(data)
-      ? data
-      : [];
-
-    if (paidSlots.length === 0) {
-      return;
-    }
-
-    const paidSlot = paidSlots[0];
-
-    setRecoveredPaidSlot(paidSlot);
-    setSelectedRoom(paidSlot.room);
-    setSelectedWall(paidSlot.wall);
-    setSelectedSection(paidSlot.section);
-    setSelectedSpot(paidSlot.spot);
-    setSelectedSlotCode(paidSlot.slot_code);
-    setReservedSlotCode(paidSlot.slot_code);
-    setPaymentConfirmed(true);
-    setCurrentStep(5);
-
-    setFlowNotice(
-      "Welcome back. Your purchased position is waiting for the memory upload."
-    );
-
-    sessionStorage.setItem(
-      "thm_app_checkout",
-      JSON.stringify({
-        room: paidSlot.room,
-        wall: paidSlot.wall,
-        section: paidSlot.section,
-        spot: paidSlot.spot,
-        slotCode: paidSlot.slot_code,
-        recoveredFromDatabase: true,
-        savedAt: Date.now(),
-      })
-    );
-  }
-
-  recoverPendingPaidSlot();
-
-  return () => {
-    cancelled = true;
-  };
-}, [
-  open,
-  paymentReturn,
-  isReplacement,
-]);
+    recoverPendingPaidSlot();
+    return () => {
+      cancelled = true;
+      checkoutRecoveryBusyRef.current = false;
+    };
+  }, [open, paymentReturn, isReplacement]);
 
   useEffect(() => {
     if (!open) return;
@@ -635,6 +580,7 @@ paymentReturnHandledRef.current = false;
   open,
   onClose,
   reservedSlotCode,
+  paymentConfirmed,
   isReservingSlot,
   isStartingPayment,
   isVerifyingPayment,
@@ -1077,9 +1023,14 @@ if (isReplacement) {
   }
 }
 
-    sessionStorage.removeItem(
-  "thm_app_checkout"
-);
+    // Keep an unrelated checkout when finishing a recovered purchase or
+    // replacing a rejected memory. Only the exact submitted attempt is cleared.
+    if (!isReplacement && submissionResult.submissionId === submissionId) {
+      removeSubmittedCheckout(
+        checkoutAttemptRef.current, recoveredPaidSlot, session.user.id, reservedSlotCode
+      );
+    }
+    checkoutAttemptRef.current = null;
 
 setSubmittedMemory({
   submissionId:
@@ -1123,307 +1074,236 @@ setUploadFormError("");
   }
 }
 
-async function handleStartPayment() {
-  if (isStartingPayment) return;
+  // CHECKOUT ACTIONS
+  async function handleStartPayment() {
+    if (checkoutOperationRef.current || checkoutRecoveryBusyRef.current ||
+        isStartingPayment || isVerifyingPayment || paymentConfirmed || isReplacement) return;
 
-  setPaymentError("");
-
-  if (
-    !selectedRoom ||
-    !selectedWall ||
-    !selectedSection ||
-    !selectedSpot ||
-    !reservedSlotCode
-  ) {
-    setPaymentError(
-      "Your reserved position could not be found. Please return and choose the position again."
-    );
-    return;
-  }
-
-  setIsStartingPayment(true);
-
-  try {
-    const {
-      data: { session },
-      error: sessionError,
-    } = await supabase.auth.getSession();
-
-    if (
-      sessionError ||
-      !session?.access_token ||
-      !session?.user
-    ) {
-      throw new Error(
-        "Your login session has expired. Please sign in again."
-      );
+    if (checkoutVerificationRequiredRef.current || checkoutAttemptRef.current?.verifyOnly) {
+      setPaymentError("Final payment verification is pending. Reopen the museum to recover your payment; do not make another payment.");
+      return;
     }
+    checkoutOperationRef.current = true;
+    setIsStartingPayment(true);
+    setPaymentError("");
+    let redirecting = false;
+    let message = "Unable to open secure checkout. Retry this same position only if you have not made a payment.";
 
-    /*
-     * Conserviamo soltanto i dati necessari a ricostruire
-     * il wizard dopo il ritorno da Stripe.
-     *
-     * Il file immagine non viene ancora scelto e quindi
-     * non deve essere salvato.
-     */
-    const checkoutState = {
-      room: selectedRoom,
-      wall: selectedWall,
-      section: selectedSection,
-      spot: selectedSpot,
-      slotCode: reservedSlotCode,
-      userId: session.user.id,
-      savedAt: Date.now(),
-    };
+    try {
+      const endpoint = getCheckoutApiUrl("create");
+      const { data: { session } = {}, error } = await supabase.auth.getSession();
+      if (error || !session?.access_token || !CHECKOUT_UUID.test(session.user?.id || "")) {
+        message = "Please sign in again before continuing.";
+        throw new Error("Authentication required");
+      }
+      const attempt = checkoutAttemptRef.current;
+      if (!isCheckoutIdentity(attempt, session.user.id) ||
+          attempt.slotCode !== reservedSlotCode ||
+          attempt.room !== selectedRoom || attempt.wall !== selectedWall ||
+          attempt.section !== selectedSection || attempt.spot !== selectedSpot ||
+          !canReplaceCheckout(readStoredCheckout(), attempt)) {
+        throw new Error("Reservation identity missing or inconsistent");
+      }
 
-    sessionStorage.setItem(
-      "thm_app_checkout",
-      JSON.stringify(checkoutState)
-    );
-
-    const response = await fetch(
-  "https://www.thehumanmosaic.art/api/create-app-checkout-session",
-      {
+      // Never create a new reservation or change its flow when retrying.
+      const attempted = { ...attempt, checkoutAttempted: true };
+      persistCheckout(attempted);
+      checkoutAttemptRef.current = attempted;
+      const response = await fetch(endpoint, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization:
-            `Bearer ${session.access_token}`,
+          Authorization: `Bearer ${session.access_token}`,
         },
         body: JSON.stringify({
-          room: selectedRoom,
-          wall: selectedWall,
-          section: selectedSection,
-          spot: selectedSpot,
-          slotCode: reservedSlotCode,
-          email: session.user.email || "",
-          note: "",
+          room: attempted.room, wall: attempted.wall, section: attempted.section,
+          spot: attempted.spot, slotCode: attempted.slotCode,
+          reservationId: attempted.reservationId, checkoutFlow: attempted.checkoutFlow,
         }),
+      });
+      if (!response.ok) throw new Error("Checkout not confirmed");
+      const result = await response.json();
+      const redirect = readCheckoutRedirect(result);
+      if (result.reservationId !== attempted.reservationId ||
+          result.checkoutFlow !== attempted.checkoutFlow ||
+          !CHECKOUT_UUID.test(result.checkoutId || "") ||
+          (attempted.checkoutId && attempted.checkoutId !== result.checkoutId) ||
+          (attempted.sessionId && attempted.sessionId !== redirect.sessionId)) {
+        throw new Error("Checkout response mismatch");
       }
-    );
-
-    const result = await response
-      .json()
-      .catch(() => ({}));
-
-    if (!response.ok) {
-      throw new Error(
-        result.error ||
-          "The secure checkout could not be created."
-      );
+      const complete = { ...attempted, checkoutId: result.checkoutId,
+        sessionId: redirect.sessionId, expiresAt: redirect.expiresAt };
+      persistCheckout(complete);
+      checkoutAttemptRef.current = complete;
+      window.location.assign(redirect.url);
+      redirecting = true;
+    } catch {
+      setPaymentError(isCheckoutAvailable() ? message :
+        "Secure checkout is unavailable in this environment. Please use the official museum.");
+    } finally {
+      if (!redirecting) {
+        checkoutOperationRef.current = false;
+        setIsStartingPayment(false);
+      }
     }
-
-    if (!result.url) {
-      throw new Error(
-        "Stripe did not return a valid checkout address."
-      );
-    }
-
-    window.location.assign(result.url);
-  } catch (error) {
-    console.error(
-      "Start Stripe checkout error:",
-      error
-    );
-
-    sessionStorage.removeItem(
-      "thm_app_checkout"
-    );
-
-    setPaymentError(
-      error.message ||
-        "The secure checkout could not be started. Please try again."
-    );
-
-    setIsStartingPayment(false);
   }
-}
 
+  // This helper is called only under checkoutOperationRef's lock.
   async function releaseReservedSlot(slotCode = reservedSlotCode) {
-  if (!slotCode) return true;
-
-  const { data, error } = await supabase.rpc(
-    "release_my_app_slot",
-    {
-      p_slot_code: slotCode,
+    if (!slotCode) return true;
+    const attempt = checkoutAttemptRef.current;
+    if (!attempt || attempt.slotCode !== slotCode ||
+        attempt.reservationStatus !== "reserved" || attempt.checkoutAttempted ||
+        !CHECKOUT_UUID.test(attempt.reservationId || "") || paymentConfirmed) return false;
+    try {
+      getCheckoutApiUrl("create");
+      const { data: { session } = {}, error: authError } = await supabase.auth.getSession();
+      if (authError || !session?.access_token || !isCheckoutIdentity(attempt, session.user?.id)) return false;
+      const { data, error } = await supabase.rpc("release_unregistered_checkout_slot", {
+        p_slot_code: attempt.slotCode, p_reservation_id: attempt.reservationId,
+      });
+      if (error || data !== true) return false;
+      removeExactCheckout(attempt);
+      checkoutAttemptRef.current = null;
+      setReservedSlotCode(null);
+      return true;
+    } catch {
+      return false;
     }
-  );
-
-  if (error) {
-    console.error("Release reserved slot error:", error);
-    return false;
   }
 
-  setReservedSlotCode(null);
-  return data === true;
-}
+  function checkoutInteractionBusy() {
+    return checkoutOperationRef.current || checkoutRecoveryBusyRef.current ||
+      isReservingSlot || isStartingPayment || isVerifyingPayment ||
+      isRecoveringPaidSlot || isSubmittingMemory;
+  }
 
   async function handleRequestClose() {
-  if (
-  isReservingSlot ||
-  isStartingPayment ||
-  isVerifyingPayment ||
-  isRecoveringPaidSlot ||
-  isSubmittingMemory
-) {
-  return;
-}
-
-  setReservationError("");
-
-  if (reservedSlotCode && !paymentConfirmed) {
-    const released = await releaseReservedSlot(
-      reservedSlotCode
-    );
-
-    if (!released) {
-      setReservationError(
-        "The reserved position could not be released. Please try again before closing."
-      );
-      return;
-    }
-  }
-
-  onClose?.();
-}
-async function handleContinue() {
-  if (!canContinue || isReservingSlot) return;
-
-  setFlowNotice("");
-  setReservationError("");
-
-  if (currentStep === 1) {
-    setCurrentStep(2);
-    return;
-  }
-
-  if (currentStep === 2) {
-    const firstSection =
-      WALL_SECTIONS[selectedWall]?.[0] || null;
-
-    setSelectedSection(firstSection);
-    setSelectedSlotCode(null);
-    setSelectedSpot(null);
-    setCurrentStep(3);
-    return;
-  }
-
-  if (currentStep === 3) {
-    setIsReservingSlot(true);
-
-    const { data, error } = await supabase.rpc(
-      "reserve_app_slot",
-      {
-        p_slot_code: selectedSlotCode,
+    if (checkoutInteractionBusy()) return;
+    checkoutOperationRef.current = true;
+    setReservationError("");
+    try {
+      const attempt = checkoutAttemptRef.current;
+      if (reservedSlotCode && !paymentConfirmed && attempt &&
+          attempt.reservationStatus === "reserved" && !attempt.checkoutAttempted) {
+        if (!reservedSlotCode || !await releaseReservedSlot(reservedSlotCode)) {
+          // A concurrent checkout may now own this reservation. Preserve
+          // the recorded identity and close without claiming it was freed.
+          setReservationError("The position could not be safely released. It will remain available for recovery.");
+        }
       }
-    );
-
-    setIsReservingSlot(false);
-
-    if (error) {
-      console.error("Reserve app slot error:", error);
-
-      setReservationError(
-        error.message?.includes("Authentication required")
-          ? "Please sign in again before reserving your position."
-          : "Your position could not be reserved. Please try again."
-      );
-
-      return;
+      // A sent or uncertain checkout must survive closing the wizard.
+      onClose?.();
+    } finally {
+      checkoutOperationRef.current = false;
     }
+  }
 
-    const reservedSlot = Array.isArray(data)
-      ? data[0]
-      : null;
-
-    if (!reservedSlot) {
-      setReservationError(
-        "This position has just been reserved by another participant. Please choose another available spot."
-      );
-
+  async function handleContinue() {
+    if (!canContinue || checkoutInteractionBusy() || checkoutRecoveryBlockedRef.current) return;
+    setFlowNotice("");
+    setReservationError("");
+    if (currentStep === 1) { setCurrentStep(2); return; }
+    if (currentStep === 2) {
+      setSelectedSection(WALL_SECTIONS[selectedWall]?.[0] || null);
       setSelectedSlotCode(null);
       setSelectedSpot(null);
-
+      setCurrentStep(3);
       return;
     }
+    if (currentStep !== 3 || isReplacement || paymentConfirmed) return;
 
-    setReservedSlotCode(reservedSlot.slot_code);
+    checkoutOperationRef.current = true;
+    setIsReservingSlot(true);
+    let message = "Your position could not be safely reserved. Please try again.";
+    try {
+      getCheckoutApiUrl("create");
+      const { data: { session } = {}, error: authError } = await supabase.auth.getSession();
+      if (authError || !session?.access_token || !CHECKOUT_UUID.test(session.user?.id || "")) {
+        message = "Please sign in again before reserving your position.";
+        throw new Error("Authentication required");
+      }
+      const saved = readStoredCheckout();
+      if (isRecentCheckout(saved)) {
+        if (isCheckoutIdentity(saved, session.user.id) &&
+            saved.slotCode === selectedSlotCode && saved.room === selectedRoom &&
+            saved.wall === selectedWall && saved.section === selectedSection) {
+          // Retry the stored reservation without touching its lifetime.
+          const attempt = { ...saved, checkoutAttempted: true };
+          checkoutAttemptRef.current = attempt;
+          restoreCheckoutState(attempt);
+          setCurrentStep(4);
+          return;
+        }
+        message = "Another checkout is waiting for recovery. Complete it before choosing a new position.";
+        throw new Error("Active recovery");
+      }
+      const { data, error } = await supabase.rpc("reserve_checkout_slot", {
+        p_slot_code: selectedSlotCode,
+      });
+      if (error) throw new Error("Reservation unavailable");
+      const attempt = checkoutFromReservation(data, {
+        slotCode: selectedSlotCode, room: selectedRoom,
+        wall: selectedWall, section: selectedSection,
+      }, session.user.id);
+      checkoutAttemptRef.current = attempt;
+      restoreCheckoutState(attempt);
+      setCurrentStep(4);
+      // A failed storage write does not allow an untracked payment. Keep
+      // the exact identity in memory so the unregistered slot can be released.
+      persistCheckout(attempt);
+    } catch {
+      setReservationError(isCheckoutAvailable() ? message :
+        "Secure checkout is unavailable in this environment. Please use the official museum.");
+    } finally {
+      checkoutOperationRef.current = false;
+      setIsReservingSlot(false);
+    }
+  }
+
+  async function handleBack() {
+    if (checkoutInteractionBusy()) return;
+    setFlowNotice("");
     setReservationError("");
-    setCurrentStep(4);
-  }
-}
-
-async function handleBack() {
-  if (
-  isReservingSlot ||
-  isStartingPayment ||
-  isVerifyingPayment ||
-  isRecoveringPaidSlot ||
-  isSubmittingMemory
-) {
-  return;
-}
-  setFlowNotice("");
-  setReservationError("");
-
-  if (currentStep === 2) {
-    setCurrentStep(1);
-    return;
-  }
-
-  if (currentStep === 3) {
-    setSelectedSlotCode(null);
-    setSelectedSpot(null);
-    setCurrentStep(2);
-    return;
-  }
-
-  if (currentStep === 5) {
-  if (paymentConfirmed) {
-    setUploadFormError(
-      "Your payment is already confirmed. Complete the memory upload to continue."
-    );
-    return;
-  }
-
-  setPaymentError("");
-  setCurrentStep(4);
-  return;
-}
-
-  if (currentStep === 4) {
-    if (paymentConfirmed) {
-  setPaymentError(
-    "This position has already been paid. Continue with the memory upload."
-  );
-  setCurrentStep(5);
-  return;
-}
-    const released = await releaseReservedSlot(
-      reservedSlotCode
-    );
-
-    if (!released) {
-      setReservationError(
-        "The reserved position could not be released. Please try again."
-      );
+    if (currentStep === 2) { setCurrentStep(1); return; }
+    if (currentStep === 3) {
+      setSelectedSlotCode(null);
+      setSelectedSpot(null);
+      setCurrentStep(2);
       return;
     }
-
-    if (previewUrl) {
-  URL.revokeObjectURL(previewUrl);
-}
-
-setSelectedFile(null);
-setPreviewUrl("");
-setMemoryNote("");
-setUploadFormError("");
-setRightsConfirmed(false);
-setGuidelinesConfirmed(false);
-setPaymentError("");
-    setCurrentStep(3);
+    if (currentStep === 5) {
+      if (paymentConfirmed) {
+        setUploadFormError("Your payment is already confirmed. Complete the memory upload to continue.");
+        return;
+      }
+      setPaymentError("");
+      setCurrentStep(4);
+      return;
+    }
+    if (currentStep !== 4) return;
+    if (paymentConfirmed) { setCurrentStep(5); return; }
+    checkoutOperationRef.current = true;
+    try {
+      if (!await releaseReservedSlot(reservedSlotCode)) {
+        setReservationError("The position has an existing or uncertain checkout. Close and recover it instead of choosing another position.");
+        return;
+      }
+      if (previewUrl) URL.revokeObjectURL(previewUrl);
+      setSelectedFile(null);
+      setPreviewUrl("");
+      setMemoryNote("");
+      setUploadFormError("");
+      setRightsConfirmed(false);
+      setGuidelinesConfirmed(false);
+      setPaymentError("");
+      setCurrentStep(3);
+    } finally {
+      checkoutOperationRef.current = false;
+    }
   }
-}
+
+  // END CHECKOUT ACTIONS
 
   function selectRoom(roomName) {
     setFlowNotice("");
@@ -1566,7 +1446,7 @@ setPaymentError("");
     spot={selectedSpot}
     reservedSlotCode={reservedSlotCode}
     accentColor={accentColor}
-    isStartingPayment={isStartingPayment}
+    isStartingPayment={isStartingPayment || isVerifyingPayment || isRecoveringPaidSlot}
     paymentError={paymentError}
     onStartPayment={handleStartPayment}
   />
@@ -1819,7 +1699,7 @@ setPaymentError("");
             {currentStep < 4 && (
   <button
     type="button"
-    disabled={!canContinue || isReservingSlot}
+    disabled={!canContinue || isReservingSlot || isRecoveringPaidSlot || isVerifyingPayment}
     style={{
       ...continueButton,
       opacity:

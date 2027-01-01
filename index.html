@@ -224,14 +224,15 @@
     }
 
     .buttons {
-      display: flex;
-      gap: 16px;
-      flex-wrap: wrap;
-      margin-top: 10px;
-      opacity: 0;
-      animation: fadeUp 1s ease-out forwards;
-      animation-delay: 0.95s;
-    }
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+  opacity: 0;
+  animation: fadeUp 1s ease-out forwards;
+  animation-delay: 0.95s;
+}
 
     .btn {
       display: inline-block;
@@ -1266,7 +1267,7 @@
 <h1>Be part of a permanent global artwork</h1>
 
 <div class="tagline">
-  Explore the live gallery. See real participants. Become part of it.
+  A new way to experience humanity. An immersive museum. Coming soon to iOS &amp; Android.
 </div>
 
 <div class="hero-highlight">
@@ -1278,15 +1279,48 @@
 </div>
 
 <div class="buttons">
-  <a href="/gallery.html" class="btn btn-primary">Explore Live Gallery</a>
+  <div style="
+  display:inline-flex;
+  flex-direction:column;
+  align-items:center;
+  gap:8px;
+  padding:24px 30px;
+  background:linear-gradient(145deg,#111,#222);
+  border:1px solid #d6b35a;
+  border-radius:18px;
+  color:#fff;
+  text-align:center;
+  box-shadow:0 8px 30px rgba(0,0,0,0.15);
+">
+  <span style="
+    color:#d6b35a;
+    font-size:12px;
+    font-weight:700;
+    letter-spacing:3px;
+  ">
+    COMING SOON
+  </span>
+
+  <strong style="font-size:22px;">
+    The Human Mosaic App
+  </strong>
+
+  <span style="font-size:14px; color:#ddd;">
+    Experience humanity like never before.
+  </span>
+
+  <span style="font-size:13px; color:#d6b35a;">
+    Coming to iOS &amp; Android
+  </span>
+</div>
   <a href="#" class="btn btn-secondary" onclick="event.preventDefault(); alert('The Human Mosaic is evolving. We are currently upgrading the participation experience to make it more immersive. Please check back soon!');">Claim Your Spot</a>
   <a href="project.html" class="btn btn-secondary">Explore the Project</a>
 </div>
 <p style="margin-top:10px; font-size:0.9rem; color:rgba(255,255,255,0.8);">
-Secure payment · Cards & PayPal accepted · Instant reservation
+Participation will reopen soon · Official mobile app in development
 </p>          
           <p style="margin-top:14px; font-size:0.92rem; color:rgba(255,255,255,0.82);">
-  From €15 · One-time payment · Official digital certificate included
+ One permanent contribution · Official digital certificate · A place in history
 </p>
         </div>           
       </div>
@@ -1355,15 +1389,14 @@ Be the first to discover new features, donation milestones, immersive gallery up
     <div class="early-box">
       <div class="early-kicker" id="early-kicker">EARLY ACCESS PHASE</div>
 
-<h2 id="early-title" style="color:#111; margin-bottom:12px;">
-  First 1,000 participants can join at a reduced entry fee.
+<h2 id="early-title" style="color:#fff; margin-bottom:12px;">
+  Special entry fees for the first 1,000 approved photographs.
 </h2>
 
-<p id="early-desc" style="color:#444; max-width:680px; margin:0 auto;">
-  Become one of the first visible participants shaping The Human Mosaic from the beginning.
-  Once the first 1,000 Early Access spots are claimed, standard prices return.
+<p id="early-desc" style="color:#ddd; max-width:680px; margin:0 auto;">
+  Be part of the first 1,000 photographs shaping The Human Mosaic from the beginning.
+  Once 1,000 photographs have been approved, standard prices return.
 </p>
-
 <div class="early-prices" id="early-prices">
   <div class="early-price-pill" id="price-identity">Identity → €5</div>
   <div class="early-price-pill" id="price-love">Love → €5</div>
@@ -1372,7 +1405,7 @@ Be the first to discover new features, donation milestones, immersive gallery up
 
       <div class="early-counter">
   <div class="early-counter-label">
-    <span id="early-claimed">0</span> / 1,000 Early Access spots claimed
+    <span id="early-claimed">0</span> / 1,000 approved photographs
   </div>
 
   <div class="early-counter-bar">
@@ -1380,7 +1413,7 @@ Be the first to discover new features, donation milestones, immersive gallery up
   </div>
 
   <div class="early-remaining" id="early-remaining">
-    1,000 early spots remaining
+    1,000 photographs remaining until standard pricing
   </div>
 </div>
 
@@ -1422,7 +1455,7 @@ Be the first to discover new features, donation milestones, immersive gallery up
               <div class="contribution-percent">70%</div>
               <div>
                 <strong>Museum & Platform Development</strong>
-                <span>Website, live gallery, immersive app, infrastructure and future physical museum development.</span>
+                <span>Website, immersive mobile app, digital museum infrastructure and future physical museum development.</span>
               </div>
             </div>
 
@@ -1465,29 +1498,35 @@ Be the first to discover new features, donation milestones, immersive gallery up
   <div class="container">
     <div class="journey-header">
       <span class="journey-kicker">THE JOURNEY</span>
-      <h2>From live gallery to a permanent museum.</h2>
+      <h2>From a global artwork to a permanent museum.</h2>
       <p>
         The Human Mosaic is designed to evolve step by step:
-        from a live digital gallery, to an immersive 3D app, and finally into a permanent physical museum.
+        from a growing global collection of human memories,
+        to an immersive mobile app, and finally into
+        a permanent physical museum.
       </p>
     </div>
 
     <div class="journey-grid">
       <div class="journey-card">
         <div class="journey-step">1</div>
-        <span class="journey-status">Already Online</span>
-        <h3>Live Gallery</h3>
+        <span class="journey-status">In Progress</span>
+        <h3>The Global Mosaic</h3>
         <p>
-          Approved photos are displayed in the public live gallery and become part of the growing artwork in real time.
+          A growing collection of human memories from
+          around the world, preserving unique stories
+          as part of a permanent global artwork.
         </p>
       </div>
 
       <div class="journey-card">
         <div class="journey-step">2</div>
-        <span class="journey-status">In Development</span>
+        <span class="journey-status">Coming Soon</span>
         <h3>Immersive 3D App</h3>
         <p>
-          Visitors will explore the collection inside a navigable 3D museum experience with thematic rooms.
+          Visitors will explore the collection inside
+          an immersive 3D museum through the official
+          The Human Mosaic app for iOS and Android.
         </p>
       </div>
 
@@ -1496,7 +1535,9 @@ Be the first to discover new features, donation milestones, immersive gallery up
         <span class="journey-status">Final Vision</span>
         <h3>Physical Museum</h3>
         <p>
-          Millions of photos from around the world displayed inside a permanent physical museum dedicated to identity, love and creativity.
+          Millions of photos from around the world
+          displayed inside a permanent physical museum
+          dedicated to identity, love and creativity.
         </p>
       </div>
     </div>
@@ -1508,10 +1549,10 @@ Be the first to discover new features, donation milestones, immersive gallery up
     <div class="donation-box">
       <div class="donation-kicker">HUMANITY IMPACT</div>
 
-      <h2>Every 1,000 participants help create a donation milestone.</h2>
+      <h2>Every 1,000 approved photographs create a donation milestone.</h2>
 
       <p style="color:#555; max-width:720px; margin:0 auto 20px; line-height:1.8;">
-        For every 1,000 participants, The Human Mosaic will make a donation to WWF and Save the Children.
+       For every 1,000 approved photographs, The Human Mosaic will make a donation to WWF and Save the Children.
         Donation milestones and public updates will be shared through our NEWS section and social channels.
       </p>
 
@@ -1526,7 +1567,7 @@ Be the first to discover new features, donation milestones, immersive gallery up
             <div class="donation-fill" id="donation-fill"></div>
           </div>
           <p style="color:#666; margin-top:12px;">
-            <span id="donation-remaining">1,000</span> participants remaining
+            <span id="donation-remaining">1,000</span> approved photographs remaining
           </p>
         </div>
 
@@ -1549,7 +1590,7 @@ Be the first to discover new features, donation milestones, immersive gallery up
 <section class="conversion-strip">
   <div class="container">
     <div class="conversion-strip-grid">
-      <div class="conversion-pill">Live Public Gallery Online</div>
+      <div class="conversion-pill">Immersive Mobile App Coming Soon</div>
       <div class="conversion-pill">Approved Images Only</div>
       <div class="conversion-pill">Human Review Within 48 Hours</div>
       <div class="conversion-pill">Official Digital Certificate</div>
@@ -1614,7 +1655,40 @@ Be the first to discover new features, donation milestones, immersive gallery up
     </div>
 
     <div class="live-links">
-      <a href="/gallery.html" class="btn btn-primary">Explore Live Gallery</a>
+      <div style="
+  display:inline-flex;
+  flex-direction:column;
+  align-items:center;
+  gap:8px;
+  padding:24px 30px;
+  background:linear-gradient(145deg,#111,#222);
+  border:1px solid #d6b35a;
+  border-radius:18px;
+  color:#fff;
+  text-align:center;
+  box-shadow:0 8px 30px rgba(0,0,0,0.15);
+">
+  <span style="
+    color:#d6b35a;
+    font-size:12px;
+    font-weight:700;
+    letter-spacing:3px;
+  ">
+    COMING SOON
+  </span>
+
+  <strong style="font-size:22px;">
+    The Human Mosaic App
+  </strong>
+
+  <span style="font-size:14px; color:#ddd;">
+    Experience humanity like never before.
+  </span>
+
+  <span style="font-size:13px; color:#d6b35a;">
+    Coming to iOS &amp; Android
+  </span>
+</div>
     </div>
   </div>
 </section>
@@ -1735,31 +1809,29 @@ function animateCount(elementId, endValue, duration = 1200) {
   requestAnimationFrame(update);
 }
   
+  
   async function loadStats() {
     try {
       const { data, error } = await supabaseClient
-        .from("submissions")
-        .select("room, approval_status");
+        .rpc("get_public_mosaic_stats");
 
       if (error) {
         console.error("Stats error:", error);
         return;
       }
 
-      let total = 0;
-      let identity = 0;
-      let love = 0;
-      let creativity = 0;
+      if (!Array.isArray(data) || data.length !== 1) {
+        console.error("Invalid public mosaic stats response");
+        return;
+      }
 
-      data.forEach(item => {
-        if (item.approval_status !== "approved") return;
+      const stats = data[0];
 
-        total++;
-
-        if (item.room === "Identity") identity++;
-        if (item.room === "Love") love++;
-        if (item.room === "Creativity") creativity++;
-      });
+      const total = Number(stats.total_memories);
+      const identity = Number(stats.identity_memories);
+      const love = Number(stats.love_memories);
+      const creativity = Number(stats.creativity_memories);
+      const donationsCompleted = Number(stats.donations_completed);
 
       animateCount("count-total", total);
 animateCount("count-identity", identity);
@@ -1772,8 +1844,6 @@ if (inlineTotal) inlineTotal.textContent = total.toLocaleString();
 if (updatesCount) updatesCount.textContent = total.toLocaleString();
 
       const donationLimit = 1000;
-
-const donationsCompleted = Math.floor(total / donationLimit);
 
 const donationProgress = total % donationLimit;
 const donationRemaining = donationLimit - donationProgress;
@@ -1799,8 +1869,10 @@ const earlyClaimedEl = document.getElementById("early-claimed");
 const earlyRemainingEl = document.getElementById("early-remaining");
 const earlyFillEl = document.getElementById("early-counter-fill");
 
-if (earlyClaimedEl) earlyClaimedEl.textContent = earlyClaimed.toLocaleString();
-if (earlyRemainingEl) earlyRemainingEl.textContent = `${earlyRemaining.toLocaleString()} early spots remaining`;
+if (earlyClaimedEl) earlyClaimedEl.textContent = Math.min(earlyClaimed, earlyLimit).toLocaleString();
+if (earlyRemainingEl) earlyRemainingEl.textContent = earlyRemaining > 0
+  ? `${earlyRemaining.toLocaleString()} photographs remaining until standard pricing`
+  : "Early Access milestone completed";
 if (earlyFillEl) earlyFillEl.style.width = `${earlyPercent}%`;
 
       const isEarlyActive = earlyClaimed < earlyLimit;
@@ -1820,11 +1892,11 @@ if (!isEarlyActive) {
 
   if (earlyTitle)
     earlyTitle.textContent =
-      "Early Access completed. Join the Mosaic at standard participation fee.";
+      "Early Access completed. Join the Mosaic at standard entry fees.";
 
   if (earlyDesc)
     earlyDesc.textContent =
-      "The first 1,000 positions have been claimed. New participants can still join the artwork at the standard rate.";
+      "The first 1,000 photographs have been approved. You can still become part of the artwork at the standard entry fees.";
 
   if (priceIdentity) priceIdentity.textContent = "Identity → €15";
   if (priceLove) priceLove.textContent = "Love → €15";
@@ -1873,11 +1945,7 @@ document.getElementById("label-creativity").textContent =
   async function loadLiveActivity() {
   try {
     const { data, error } = await supabaseClient
-      .from("submissions")
-      .select("room, country, approved_at, created_at, approval_status")
-      .eq("approval_status", "approved")
-      .order("approved_at", { ascending: false })
-      .limit(8);
+  .rpc("get_public_mosaic_live_activity");
 
     const liveActivityEl = document.getElementById("liveActivity");
     if (!liveActivityEl) return;
@@ -1890,7 +1958,7 @@ document.getElementById("label-creativity").textContent =
     const messages = data.map(item => {
       const room = item.room || "The project";
       const country = item.country || "a new participant";
-      return `${country} just joined the ${room} Room`;
+      return `A memory from ${country} is part of the ${room} Room`;
     });
 
     let index = 0;

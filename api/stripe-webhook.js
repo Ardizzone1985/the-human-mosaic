@@ -25,81 +25,112 @@ async function getRawBody(req) {
   });
 }
 
-async function markSlotAsPaid(supabase, payload) {
-  const {
-    slotCode,
-    reservationId = null,
-    sessionId = null,
-    paymentStatus = "paid",
-    customerEmail = null,
-    room = null,
-    fullName = null,
-    country = null,
-  } = payload;
+// Only signed, paid, registered photographic Checkout sessions can confirm
+// a slot. The atomic RPC independently validates the persisted contract.
+async function recordRegisteredPhotoPayment(supabase, stripe, event, stripeSecretKey) {
+  const snapshot = event.data.object;
+  const stripeMode = /^(?:sk|rk)_(live|test)_/.exec(stripeSecretKey)?.[1];
+  const expectedLiveMode = stripeMode === "live";
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-  if (!sessionId || !sessionId.startsWith("cs_")) {
-    throw new Error(
-      "Invalid Checkout session ID for photo payment"
+  function validSession(s) {
+    const m = s?.metadata;
+    return (
+      !!stripeMode &&
+      s?.object === "checkout.session" &&
+      typeof s.id === "string" &&
+      /^cs_(live|test)_[A-Za-z0-9]+$/.test(s.id) &&
+      s.id.startsWith(`cs_${stripeMode}_`) &&
+      s.livemode === expectedLiveMode &&
+      event.livemode === expectedLiveMode &&
+      s.mode === "payment" &&
+      s.status === "complete" &&
+      s.payment_status === "paid" &&
+      Number.isSafeInteger(s.amount_total) &&
+      s.amount_total >= 0 &&
+      s.amount_total <= 2147483647 &&
+      typeof s.currency === "string" &&
+      /^[a-z]{3}$/.test(s.currency) &&
+      Number.isSafeInteger(s.expires_at) &&
+      s.expires_at > 0 &&
+      m?.source === "immersive_app" &&
+      typeof m.checkoutId === "string" && uuid.test(m.checkoutId) &&
+      typeof m.reservationId === "string" && uuid.test(m.reservationId) &&
+      typeof m.userId === "string" && uuid.test(m.userId) &&
+      typeof m.slotCode === "string" &&
+      !!m.slotCode.trim() && m.slotCode.length <= 100 &&
+      m.slotCode === s.client_reference_id &&
+      ["gallery", "wizard"].includes(m.checkoutFlow)
     );
   }
 
-  if (!slotCode) {
-    throw new Error(
-      "Missing slotCode for photo payment"
-    );
+  if (!validSession(snapshot)) {
+    // Includes legacy checkouts lacking registry metadata. Do not silently
+    // invoke the old, less restrictive photo payment recording RPC.
+    console.warn("Paid photo checkout requires reconciliation", {
+      eventId: event.id,
+      sessionId: snapshot?.id,
+    });
+    throw new Error("Paid photo checkout has invalid or legacy registry identity");
   }
 
+  // Retrieve the authoritative current Stripe session after signature
+  // verification. No payment confirmation based on browser data.
+  const verified = await stripe.checkout.sessions.retrieve(snapshot.id);
+  if (!validSession(verified) ||
+      verified.id !== snapshot.id ||
+      verified.amount_total !== snapshot.amount_total ||
+      verified.currency !== snapshot.currency ||
+      verified.expires_at !== snapshot.expires_at ||
+      verified.client_reference_id !== snapshot.client_reference_id ||
+      ["source", "checkoutId", "reservationId", "userId", "slotCode", "checkoutFlow"]
+        .some((key) => verified.metadata[key] !== snapshot.metadata[key])) {
+    console.warn("Paid photo checkout differs from signed event", {
+      sessionId: snapshot.id,
+    });
+    throw new Error("Paid photo checkout verification failed");
+  }
+
+  const metadata = verified.metadata;
   const { data: result, error } = await supabase.rpc(
-    "record_app_slot_payment",
+    "record_registered_app_slot_payment",
     {
-      p_stripe_session_id: sessionId,
-      p_slot_code: slotCode,
-      p_reservation_id: reservationId,
-      p_payment_status: paymentStatus,
-      p_customer_email: customerEmail,
-      p_room: room,
-      p_full_name: fullName,
-      p_country: country,
+      p_checkout_id: metadata.checkoutId,
+      p_stripe_session_id: verified.id,
+      p_reservation_id: metadata.reservationId,
+      p_slot_code: metadata.slotCode,
+      p_user_id: metadata.userId,
+      p_payment_status: verified.payment_status,
+      p_amount_total: verified.amount_total,
+      p_currency: verified.currency,
+      p_expires_at: verified.expires_at,
+      p_livemode: verified.livemode,
     }
   );
 
   if (error) {
-    console.error(
-      "❌ Atomic photo payment recording failed:",
-      {
-        sessionId,
-        slotCode,
-        error,
-      }
-    );
-
-    throw new Error(
-      `Atomic photo payment recording failed for ${sessionId}`
-    );
+    console.error("Registered photo payment database operation failed", {
+      sessionId: verified.id,
+    });
+    throw new Error("Atomic registered photo payment failed");
   }
 
-  if (
-    result !== "confirmed" &&
-    result !== "already_processed" &&
-    result !== "needs_review"
-  ) {
-    throw new Error(
-      `Unexpected photo payment result: ${result}`
-    );
-  }
-
-  if (result === "needs_review") {
-    console.warn(
-      "⚠️ Paid photo checkout requires manual reconciliation:",
-      { sessionId, slotCode, reservationId }
-    );
+  if (result === "confirmed" || result === "already_processed") {
+    console.log("Registered photo payment processed", {
+      sessionId: verified.id,
+      result,
+    });
+  } else if (result === "needs_review") {
+    // A genuine paid event was durably recorded (or already retained)
+    // for reconciliation. Never automatically grant the disputed slot.
+    console.warn("Registered photo payment retained for review", {
+      sessionId: verified.id,
+      reservationId: metadata.reservationId,
+      slotCode: metadata.slotCode,
+    });
   } else {
-    console.log(
-      "✅ Atomic photo payment processed:",
-      { sessionId, slotCode, result }
-    );
+    throw new Error("Unexpected registered photo payment result");
   }
-
   return result;
 }
 
@@ -937,6 +968,15 @@ export default async function handler(
   req,
   res
 ) {
+  // Stripe sends server-to-server webhooks, so an Origin check is not
+  // appropriate. Enforce Production and verify the Stripe signature instead.
+  // Never initialize any SDK, read a body, or mutate LIVE from Preview/local.
+  if (process.env.VERCEL_ENV !== "production") {
+    return res.status(403).json({
+      received: false,
+      error: "Webhook unavailable in this environment",
+    });
+  }
   if (req.method !== "POST") {
     return res
       .status(405)
@@ -961,9 +1001,9 @@ export default async function handler(
       process.env
         .SUPABASE_SERVICE_ROLE_KEY;
 
-    if (!stripeSecretKey) {
+    if (!/^(?:sk|rk)_live_/.test(stripeSecretKey || "")) {
       console.error(
-        "❌ Missing STRIPE_SECRET_KEY"
+        "Production Stripe configuration unavailable"
       );
 
       return res
@@ -1000,23 +1040,9 @@ export default async function handler(
         });
     }
 
-    const stripe =
-      new Stripe(
-        stripeSecretKey
-      );
+    const signature = req.headers?.["stripe-signature"];
 
-    const supabase =
-      createClient(
-        supabaseUrl,
-        supabaseServiceRoleKey
-      );
-
-    const signature =
-      req.headers[
-        "stripe-signature"
-      ];
-
-    if (!signature) {
+    if (typeof signature !== "string" || !signature.trim()) {
       console.error(
         "❌ Missing Stripe-Signature header"
       );
@@ -1028,8 +1054,8 @@ export default async function handler(
   });
     }
 
-    const rawBody =
-      await getRawBody(req);
+    const stripe = new Stripe(stripeSecretKey);
+    const rawBody = await getRawBody(req);
 
     let event;
 
@@ -1053,6 +1079,33 @@ export default async function handler(
     error: "Invalid webhook signature",
   });
     }
+
+    // No database client before the signed event is proven LIVE.
+    // This also protects the pre-existing sponsor branch, not just photos.
+    if (event?.livemode !== true || typeof event.type !== "string") {
+      return res.status(400).json({
+        received: false,
+        error: "Invalid webhook environment",
+      });
+    }
+    if ([
+      "checkout.session.completed",
+      "checkout.session.async_payment_succeeded",
+      "checkout.session.expired",
+    ].includes(event.type)) {
+      const session = event.data?.object;
+      if (session?.object !== "checkout.session" ||
+          session.livemode !== true ||
+          typeof session.id !== "string" ||
+          !/^cs_live_[A-Za-z0-9]+$/.test(session.id)) {
+        return res.status(400).json({
+          received: false,
+          error: "Invalid checkout environment",
+        });
+      }
+    }
+
+    const supabase = createClient(supabaseUrl, supabaseServiceRoleKey);
 
     /*
      * CHECKOUT COMPLETATO
@@ -1132,83 +1185,29 @@ export default async function handler(
        * FOTO / MEMORY
        */
       else if (source === "immersive_app") {
-        const slotCode =
-          session.metadata
-            ?.slotCode ||
-          session
-            .client_reference_id ||
-          null;
-
-        console.log(
-          "✅ checkout.session.completed",
-          {
-            sessionId:
-              session.id,
-            slotCode,
-            paymentStatus:
-              session.payment_status ||
-              null,
-            email:
-              session.metadata
-                ?.email ||
-              session
-                .customer_details
-                ?.email ||
-              null,
-          }
-        );
-
         if (session.payment_status === "paid") {
-  await markSlotAsPaid(
-    supabase,
-    {
-      slotCode,
-
-      reservationId:
-  session.metadata?.reservationId || null,
-
-      sessionId:
-        session.id,
-
-      paymentStatus:
-        session.payment_status,
-
-      customerEmail:
-        session.metadata
-          ?.email ||
-        session
-          .customer_details
-          ?.email ||
-        null,
-
-      room:
-        session.metadata
-          ?.room ||
-        null,
-
-      fullName:
-        session.metadata
-          ?.fullName ||
-        null,
-
-      country:
-        session.metadata
-          ?.country ||
-        null,
-    }
-  );
-} else {
-  console.log(
-    "ℹ️ Photo checkout completed but payment is not yet paid:",
-    {
-      sessionId: session.id,
-      slotCode,
-      paymentStatus:
-        session.payment_status || null,
-    }
-  );
-}
-
+          await recordRegisteredPhotoPayment(
+            supabase,
+            stripe,
+            event,
+            stripeSecretKey
+          );
+        } else if (
+          event.type === "checkout.session.completed" &&
+          session.payment_status === "unpaid"
+        ) {
+          // A delayed payment may emit async_payment_succeeded later.
+          // No database write or slot confirmation is permitted yet.
+          console.log("Photo checkout completed awaiting payment", {
+            sessionId: session.id,
+          });
+        } else {
+          console.warn("Unexpected photo checkout payment status", {
+            sessionId: session.id,
+            eventType: event.type,
+          });
+          throw new Error("Photo checkout payment requires reconciliation");
+        }
       }
     }
 
@@ -1276,77 +1275,70 @@ if (event.type === "payment_intent.succeeded") {
               null,
           }
         );
-      } else {
-        const slotCode =
-          session.metadata
-            ?.slotCode ||
-          session
-            .client_reference_id ||
-          null;
+      } else if (source === "immersive_app") {
+        const sessionId = session.id;
+        const slotCode = session.metadata?.slotCode;
+        const reservationId = session.metadata?.reservationId;
+        const stripeMode = /^(?:sk|rk)_(live|test)_/.exec(stripeSecretKey)?.[1];
+        const expectedLiveMode = stripeMode === "live";
 
-        console.log(
-          "⌛ checkout.session.expired",
+        // A signed expiry event may release only an unpaid photo checkout
+        // whose exact session, reservation and slot are registered.
+        if (
+          session.object !== "checkout.session" ||
+          !stripeMode ||
+          typeof sessionId !== "string" ||
+          !/^cs_(live|test)_[A-Za-z0-9]+$/.test(sessionId) ||
+          !sessionId.startsWith(`cs_${stripeMode}_`) ||
+          session.livemode !== expectedLiveMode ||
+          event.livemode !== expectedLiveMode ||
+          session.mode !== "payment" ||
+          session.status !== "expired" ||
+          session.payment_status !== "unpaid" ||
+          typeof slotCode !== "string" ||
+          !slotCode.trim() ||
+          slotCode.length > 100 ||
+          session.client_reference_id !== slotCode ||
+          typeof reservationId !== "string" ||
+          !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(reservationId)
+        ) {
+          console.warn("Photo checkout expiry has inconsistent identity or state");
+          throw new Error("Photo checkout expiry requires reconciliation");
+        }
+
+        const { data: result, error } = await supabase.rpc(
+          "expire_registered_app_checkout",
           {
-            sessionId:
-              session.id,
-            slotCode,
-            email:
-              session.metadata
-                ?.email ||
-              null,
+            p_stripe_session_id: sessionId,
+            p_reservation_id: reservationId,
+            p_slot_code: slotCode,
           }
         );
 
-        
-const reservationId =
-  session.metadata?.reservationId || null;
-
-if (slotCode && reservationId) {
-  const { data: releasedSlots, error } =
-    await supabase
-      .from("slots")
-      .update({
-        status: "available",
-        reserved_at: null,
-        reserved_by: null,
-        reservation_id: null,
-        submission_id: null,
-        payment_confirmed: false,
-        payment_confirmed_at: null,
-      })
-      .eq("slot_code", slotCode)
-      .eq("reservation_id", reservationId)
-      .eq("status", "reserved")
-      .eq("payment_confirmed", false)
-      .select("id");
-
-  if (error) {
-    console.error(
-      "❌ DB UPDATE ERROR (expired):",
-      error
-    );
-    throw error;
-  }
-
-  if (releasedSlots?.length === 1) {
-    console.log(
-      "✅ Expired reservation released:",
-      slotCode,
-      reservationId
-    );
-  } else {
-    console.log(
-      "ℹ️ Expired session did not match an active reservation:",
-      session.id
-    );
-  }
-} else {
-  console.log(
-    "ℹ️ Expired session skipped: missing slotCode or reservationId",
-    session.id
-  );
-}
+        if (error) {
+          console.error("Registered photo checkout expiry failed");
+          throw new Error("Photo checkout expiry database operation failed");
         }
+
+        if (result === "expired" || result === "already_expired") {
+          console.log("Registered photo checkout expiry processed", {
+            sessionId,
+            result,
+          });
+        } else {
+          // Unregistered, conflicting or unresolved sessions are never
+          // allowed to release a slot. Keep the webhook retryable for review.
+          console.warn("Photo checkout expiry requires reconciliation", {
+            sessionId,
+            slotCode,
+            reservationId,
+            result: result === "needs_review" ? "needs_review" : "unexpected_result",
+          });
+          throw new Error("Photo checkout expiry requires reconciliation");
+        }
+      } else {
+        // Other Stripe products must never enter the photographic slot flow.
+        console.log("Unrelated checkout expiry ignored");
       }
     }
 

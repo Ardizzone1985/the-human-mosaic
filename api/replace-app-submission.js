@@ -204,22 +204,20 @@ if (error) {
     error
   );
 
-  /*
-   * Se il database rifiuta la sostituzione,
-   * eliminiamo la nuova immagine appena caricata.
-   */
-  const { error: cleanupError } =
-    await supabaseAdmin.storage
-      .from("images")
-      .remove([safeImageFileName]);
-
-  if (cleanupError) {
-    console.error(
-      "Replacement image rollback error:",
-      cleanupError
-    );
-  }
-
+ /*
+ * SECURITY HARDENING:
+ * Never automatically delete a replacement image
+ * after an RPC error.
+ *
+ * The file may already belong to an existing
+ * submission or a concurrent successful request.
+ *
+ * Unreferenced files must be handled separately
+ * through a controlled Storage cleanup process.
+ */
+console.warn(
+  "Automatic replacement image cleanup skipped for data integrity."
+);
   const message =
     error.message ||
     "The memory could not be replaced";
@@ -260,8 +258,15 @@ if (!result?.submission_id) {
 }
 
 /*
- * Solo dopo il successo del database eliminiamo
- * la vecchia immagine dallo Storage.
+ * SECURITY HARDENING:
+ * Never automatically delete the previous image
+ * after a successful replacement.
+ *
+ * The file may still be referenced by another
+ * submission or a concurrent request.
+ *
+ * Old images must be handled separately through
+ * a controlled Storage cleanup process.
  */
 const oldImageFileName =
   result.old_image_file_name;
@@ -270,17 +275,9 @@ if (
   oldImageFileName &&
   oldImageFileName !== safeImageFileName
 ) {
-  const { error: oldImageDeleteError } =
-    await supabaseAdmin.storage
-      .from("images")
-      .remove([oldImageFileName]);
-
-  if (oldImageDeleteError) {
-    console.error(
-      "Old replacement image deletion warning:",
-      oldImageDeleteError
-    );
-  }
+  console.info(
+    "Previous image retained for controlled storage cleanup."
+  );
 }
 
 return res.status(200).json({

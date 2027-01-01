@@ -772,7 +772,25 @@
 
     const supabaseClient = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
+    let projectNewsSaveInProgress = false;
+
+function setProjectNewsSaveState(isSaving) {
+  projectNewsSaveInProgress = isSaving;
+
+  document.getElementById("newsTitle").disabled = isSaving;
+  document.getElementById("newsMessage").disabled = isSaving;
+  document.getElementById("newsSubmitBtn").disabled = isSaving;
+
+  document
+    .querySelectorAll("#publishedNewsList button")
+    .forEach((button) => {
+      button.disabled = isSaving;
+    });
+}
+
     async function saveProjectNews() {
+
+        if (projectNewsSaveInProgress) return;
 
   const newsId =
     document.getElementById("editingNewsId").value;
@@ -787,44 +805,112 @@
     alert("Please write both title and message.");
     return;
   }
-
+  
   if (newsId) {
 
-    const { error } = await supabaseClient
-      .from("project_news")
-      .update({
-        title,
-        message
-      })
-      .eq("id", newsId);
+    const button =
+      document.getElementById("newsSubmitBtn");
 
-    if (error) {
-      console.error(error);
-      alert("Error updating news.");
+    if (button.disabled) return;
+
+setProjectNewsSaveState(true);
+button.textContent = "Updating...";
+
+    try {
+      const response = await fetch(
+        "/api/admin-login?action=update-project-news",
+        {
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            id: newsId,
+            title,
+            message,
+          }),
+        }
+      );
+
+      const result = await response.json();
+
+      if (!response.ok || result.success !== true) {
+        throw new Error(
+          result.error || "Unable to update news."
+        );
+      }
+
+      alert("News updated successfully ✅");
+      await loadPublishedNews();
+
+    } catch (error) {
+      console.error("Project news update error:", error);
+
+      alert(
+        "Update not confirmed. Check the news list before retrying."
+      );
+
       return;
-    }
 
-    alert("News updated successfully ✅");
+    } finally {
+  setProjectNewsSaveState(false);
+  button.textContent = "Update News";
+}
 
   } else {
 
-    const { error } = await supabaseClient
-      .from("project_news")
-      .insert([
+    const button =
+      document.getElementById("newsSubmitBtn");
+
+    if (button.disabled) return;
+
+setProjectNewsSaveState(true);
+button.textContent = "Publishing...";
+
+    try {
+      const response = await fetch(
+        "/api/admin-login?action=create-project-news",
         {
-          title,
-          message,
-          is_published: true
+          method: "POST",
+          credentials: "same-origin",
+          cache: "no-store",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            title,
+            message,
+            is_published: true,
+          }),
         }
-      ]);
+      );
 
-    if (error) {
-      console.error(error);
-      alert("Error publishing news.");
+      const result = await response.json();
+
+      if (!response.ok || result.success !== true) {
+        throw new Error(
+          result.error || "Unable to publish news."
+        );
+      }
+
+      alert("News published successfully ✅");
+      await loadPublishedNews();
+
+    } catch (error) {
+      console.error("Project news creation error:", error);
+
+      alert(
+        "Publication not confirmed. Check the news list before retrying."
+      );
+
       return;
-    }
 
-    alert("News published successfully ✅");
+    } finally {
+  setProjectNewsSaveState(false);
+  button.textContent = "Publish News";
+}
   }
 
   document.getElementById("editingNewsId").value = "";
@@ -833,53 +919,139 @@
 
   document.getElementById("newsSubmitBtn").innerText =
     "Publish News";
-
-  loadPublishedNews();
 }
-
-    async function loadPublishedNews() {
+    
+async function loadPublishedNews() {
   const list = document.getElementById("publishedNewsList");
   if (!list) return;
 
-  list.innerHTML = "Loading news...";
+  list.textContent = "Loading news...";
 
-  const { data, error } = await supabaseClient
-    .from("project_news")
-    .select("id, title, message, created_at")
-    .order("created_at", { ascending: false })
-    .limit(30);
+  try {
+    const response = await fetch(
+      "/api/admin-login?action=project-news",
+      {
+        method: "GET",
+        credentials: "same-origin",
+        cache: "no-store",
+      }
+    );
 
-  if (error) {
-    console.error(error);
-    list.innerHTML = "Error loading news.";
-    return;
+    const result = await response.json();
+
+    if (!response.ok || result?.success !== true) {
+      throw new Error(
+        result?.error || "Unable to load project news."
+      );
+    }
+
+    if (!Array.isArray(result.news)) {
+      throw new Error("Invalid project news response.");
+    }
+
+    const data = result.news;
+
+    if (data.length === 0) {
+      list.textContent = "No news published yet.";
+      return;
+    }
+
+    const uuidPattern =
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+    const fragment = document.createDocumentFragment();
+
+    for (const item of data) {
+      if (
+        !item ||
+        typeof item !== "object" ||
+        Array.isArray(item) ||
+        typeof item.id !== "string" ||
+        !uuidPattern.test(item.id) ||
+        typeof item.title !== "string" ||
+        typeof item.message !== "string" ||
+        typeof item.created_at !== "string" ||
+        !Number.isFinite(Date.parse(item.created_at))
+      ) {
+        throw new Error("Invalid project news item.");
+      }
+
+      const card = document.createElement("div");
+
+      card.style.cssText =
+        "border:1px solid #ddd; border-radius:14px; padding:14px; background:#fcfcfb;";
+
+      const title = document.createElement("strong");
+      title.textContent = item.title;
+
+      const date = document.createElement("div");
+
+      date.style.cssText =
+        "font-size:0.82rem; color:#777; margin:6px 0;";
+
+      date.textContent =
+        new Date(item.created_at).toLocaleString();
+
+      const message = document.createElement("div");
+
+      message.style.cssText =
+        "color:#555; margin-bottom:12px;";
+
+      message.textContent = item.message;
+
+      const editButton = document.createElement("button");
+
+      editButton.type = "button";
+      editButton.className = "filter-btn";
+      editButton.textContent = "Edit";
+      editButton.disabled = projectNewsSaveInProgress;
+
+      editButton.addEventListener("click", () => {
+        if (projectNewsSaveInProgress) return;
+
+        editProjectNews(
+          item.id,
+          item.title,
+          item.message
+        );
+      });
+
+      const deleteButton = document.createElement("button");
+
+      deleteButton.type = "button";
+      deleteButton.className = "delete-btn";
+      deleteButton.textContent = "Delete";
+      deleteButton.disabled = projectNewsSaveInProgress;
+
+      deleteButton.addEventListener("click", () => {
+        if (projectNewsSaveInProgress) return;
+
+        deleteProjectNews(item.id);
+      });
+
+      card.append(
+        title,
+        date,
+        message,
+        editButton,
+        document.createTextNode(" "),
+        deleteButton
+      );
+
+      fragment.appendChild(card);
+    }
+
+    list.replaceChildren(fragment);
+
+  } catch (error) {
+    console.error("Project news load error:", error);
+    list.textContent = "Error loading news.";
   }
-
-  if (!data || data.length === 0) {
-    list.innerHTML = "No news published yet.";
-    return;
-  }
-
-  list.innerHTML = data.map(item => `
-    <div style="border:1px solid #ddd; border-radius:14px; padding:14px; background:#fcfcfb;">
-      <strong>${item.title}</strong>
-      <div style="font-size:0.82rem; color:#777; margin:6px 0;">
-        ${new Date(item.created_at).toLocaleString()}
-      </div>
-      <div style="color:#555; margin-bottom:12px;">${item.message}</div>
-
-      <button class="filter-btn" onclick="editProjectNews('${item.id}', \`${item.title.replace(/`/g, "\\`")}\`, \`${item.message.replace(/`/g, "\\`")}\`)">
-        Edit
-      </button>
-
-      <button class="delete-btn" onclick="deleteProjectNews('${item.id}')">
-        Delete
-      </button>
-    </div>
-  `).join("");
 }
 
 function editProjectNews(id, title, message) {
+  if (projectNewsSaveInProgress) return;
+
   document.getElementById("editingNewsId").value = id;
   document.getElementById("newsTitle").value = title;
   document.getElementById("newsMessage").value = message;
@@ -889,22 +1061,79 @@ function editProjectNews(id, title, message) {
 }
 
 async function deleteProjectNews(id) {
-  const ok = confirm("Delete this news?");
-  if (!ok) return;
+  if (projectNewsSaveInProgress) return;
 
-  const { error } = await supabaseClient
-    .from("project_news")
-    .delete()
-    .eq("id", id);
-
-  if (error) {
-    console.error(error);
-    alert("Error deleting news.");
+  if (
+    typeof id !== "string" ||
+    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
+  ) {
+    alert("Invalid news ID.");
     return;
   }
 
-  alert("News deleted ✅");
-  loadPublishedNews();
+  const confirmed = confirm(
+    "Delete this news permanently?\n\nThis action cannot be undone."
+  );
+
+  if (!confirmed) return;
+
+  setProjectNewsSaveState(true);
+
+  try {
+    const response = await fetch(
+      "/api/admin-login?action=delete-project-news",
+      {
+        method: "POST",
+        credentials: "same-origin",
+        cache: "no-store",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          id,
+        }),
+      }
+    );
+
+    const result = await response.json();
+
+    if (
+      !response.ok ||
+      result.success !== true ||
+      result.deletedNews?.id !== id
+    ) {
+      throw new Error(
+        result.error || "Unable to confirm news deletion."
+      );
+    }
+
+    const editingId =
+      document.getElementById("editingNewsId");
+
+    if (editingId.value === id) {
+      editingId.value = "";
+
+      document.getElementById("newsTitle").value = "";
+      document.getElementById("newsMessage").value = "";
+
+      document.getElementById("newsSubmitBtn").textContent =
+        "Publish News";
+    }
+
+    alert("News deleted successfully ✅");
+
+    await loadPublishedNews();
+
+  } catch (error) {
+    console.error("Project news deletion error:", error);
+
+    alert(
+      "Deletion not confirmed. Check the news list before retrying."
+    );
+
+  } finally {
+    setProjectNewsSaveState(false);
+  }
 }
     
     const grid = document.getElementById("grid");
@@ -1032,13 +1261,179 @@ cancelRejectBtn.addEventListener("click", closeRejectModal);
     let impactDonationsData = [];
 let impactDonationsPage = 1;
 
+// Capture the version when opening Edit, not when submitting it.
+let impactDonationEditSnapshot = null;
+let impactDonationRequestInProgress = false;
+
+function normalizeImpactDonationVersion(value) {
+  if (typeof value !== "string") return null;
+
+  const match = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,6}))?(?:Z|\+00:00)$/.exec(value);
+  if (!match || match[0] !== value || match[1].startsWith("0000-")) {
+    return null;
+  }
+
+  const normalized =
+    match[1] + "." + (match[2] || "").padEnd(6, "0") + "Z";
+  const parsed = new Date(normalized);
+
+  return Number.isFinite(parsed.getTime()) &&
+    parsed.toISOString().slice(0, 19) === match[1]
+    ? normalized
+    : null;
+}
+
+function verifiedImpactDonationCreate(responseStatus, result, payload) {
+  const isObject = value =>
+    value !== null &&
+    typeof value === "object" &&
+    !Array.isArray(value);
+
+  if (
+    responseStatus !== 201 ||
+    !isObject(result) ||
+    result.success !== true ||
+    !isObject(result.donation) ||
+    !isObject(payload)
+  ) {
+    return false;
+  }
+
+  const donation = result.donation;
+
+  const normalizeAmount = value => {
+    if (
+      typeof value !== "string" &&
+      typeof value !== "number"
+    ) {
+      return null;
+    }
+
+    const text = String(value).trim();
+    const match = /^(\d{1,10})(?:\.(\d{1,2}))?$/.exec(text);
+
+    if (!match || match[0] !== text) {
+      return null;
+    }
+
+    const cents =
+      Number(match[1]) * 100 +
+      Number((match[2] || "").padEnd(2, "0"));
+
+    return Number.isSafeInteger(cents) &&
+      cents >= 1 &&
+      cents <= 999999999999
+      ? cents
+      : null;
+  };
+
+  const normalizeOptional = value =>
+    value === null ? null : value.trim() || null;
+
+  if (
+    typeof payload.title !== "string" ||
+    !payload.title.trim() ||
+    typeof payload.organizationName !== "string" ||
+    !payload.organizationName.trim() ||
+    (payload.cause !== null &&
+      typeof payload.cause !== "string") ||
+    (payload.description !== null &&
+      typeof payload.description !== "string") ||
+    typeof payload.currency !== "string" ||
+    payload.currency.trim().toUpperCase() !== "EUR" ||
+    typeof payload.isPublished !== "boolean" ||
+    typeof payload.donationDate !== "string" ||
+    !/^\d{4}-\d{2}-\d{2}$/.test(payload.donationDate) ||
+    payload.donationDate.startsWith("0000-")
+  ) {
+    return false;
+  }
+
+  const donationDate = new Date(
+    payload.donationDate + "T00:00:00.000Z"
+  );
+
+  if (
+    !Number.isFinite(donationDate.getTime()) ||
+    donationDate.toISOString().slice(0, 10) !==
+      payload.donationDate
+  ) {
+    return false;
+  }
+
+  const expectedAmount = normalizeAmount(payload.amount);
+  const returnedAmount = normalizeAmount(donation.amount);
+
+  const created = normalizeImpactDonationVersion(
+    donation.created_at
+  );
+
+  const updated = normalizeImpactDonationVersion(
+    donation.updated_at
+  );
+
+  return (
+    typeof donation.id === "string" &&
+    donation.id.length === 36 &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(donation.id) &&
+    donation.title === payload.title.trim() &&
+    donation.organization_name ===
+      payload.organizationName.trim() &&
+    donation.cause === normalizeOptional(payload.cause) &&
+    donation.description ===
+      normalizeOptional(payload.description) &&
+    expectedAmount !== null &&
+    returnedAmount !== null &&
+    returnedAmount === expectedAmount &&
+    donation.currency === "EUR" &&
+    donation.donation_date === payload.donationDate &&
+    donation.is_published === payload.isPublished &&
+    created !== null &&
+    updated !== null &&
+    updated >= created
+  );
+}
+
+function verifiedImpactDonationUpdate(result, id, expectedUpdatedAt, isPublished) {
+  const expected = normalizeImpactDonationVersion(expectedUpdatedAt);
+  const donation = result?.donation;
+  const updated = normalizeImpactDonationVersion(donation?.updated_at);
+
+  return result?.success === true &&
+    donation?.id === id &&
+    donation.is_published === isPublished &&
+    expected !== null &&
+    updated !== null &&
+    updated > expected;
+}
+
+// Prevent other local actions from altering the edit form during a request.
+function setImpactDonationRequestInProgress(inProgress) {
+  impactDonationRequestInProgress = inProgress;
+
+  for (const id of [
+    "impactTitle", "impactOrganization", "impactCause",
+    "impactDonationDate", "impactAmount", "impactCurrency",
+    "impactDescription", "impactPublished",
+    "addImpactDonationBtn", "cancelImpactDonationEditBtn"
+  ]) {
+    document.getElementById(id).disabled = inProgress;
+  }
+
+  for (const button of document.querySelectorAll(
+    "#impactDonationsList button[data-impact-mutation]"
+  )) {
+    button.disabled = inProgress;
+  }
+}
+
 const IMPACT_DONATIONS_PER_PAGE = 10;
 
     async function loadImpactDonations() {
   const list = document.getElementById("impactDonationsList");
   const status = document.getElementById("impactDonationStatus");
 
-  if (!list || !status) return;
+  if (!list || !status) return false;
 
   list.innerHTML = "Loading donations...";
 
@@ -1053,13 +1448,17 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
 
     const result = await response.json();
 
-    if (!response.ok) {
+    if (
+      !response.ok ||
+      result?.success !== true ||
+      !Array.isArray(result.donations)
+    ) {
       throw new Error(
-        result.error || "Unable to load impact donations."
+        result?.error || "Unable to load impact donations."
       );
     }
 
-    impactDonationsData = result.donations || [];
+    impactDonationsData = result.donations;
     impactDonationsPage = 1;
 
     renderImpactDonationsPage();
@@ -1067,27 +1466,49 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
     status.textContent =
       `${impactDonationsData.length} contribution(s) loaded.`;
 
+    return true;
+
   } catch (error) {
     console.error(
       "Impact donations load error:",
       error
     );
 
-    list.innerHTML =
+    // Discard stale list data, but never change the active edit snapshot.
+    impactDonationsData = [];
+    impactDonationsPage = 1;
+
+    list.textContent =
       "Unable to load impact donations.";
 
     status.textContent =
       "Unable to load contributions.";
+
+    return false;
   }
 }
 
     async function createImpactDonation() {
+  if (impactDonationRequestInProgress) return;
+
   const editingId =
     document.getElementById(
       "editingImpactDonationId"
     ).value.trim();
 
   const isEditing = Boolean(editingId);
+  const expectedUpdatedAt = impactDonationEditSnapshot?.updatedAt;
+
+  if (
+    isEditing &&
+    (
+      impactDonationEditSnapshot?.id !== editingId ||
+      !normalizeImpactDonationVersion(expectedUpdatedAt)
+    )
+  ) {
+    alert("Donation version unavailable. Copy your edits and reopen the donation before saving.");
+    return;
+  }
 
   const title =
     document.getElementById("impactTitle").value.trim();
@@ -1132,7 +1553,7 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
     return;
   }
 
-  button.disabled = true;
+  setImpactDonationRequestInProgress(true);
 
   button.textContent =
     isEditing
@@ -1143,6 +1564,9 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
     isEditing
       ? "Updating donation..."
       : "Saving donation...";
+
+  let creationConfirmed = false;
+  let updateConfirmed = false;
 
   try {
     const endpoint = isEditing
@@ -1162,6 +1586,7 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
 
     if (isEditing) {
       payload.id = editingId;
+      payload.expectedUpdatedAt = expectedUpdatedAt;
     }
 
     const response = await fetch(
@@ -1178,6 +1603,12 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
 
     const result = await response.json();
 
+    if (isEditing && response.status === 409) {
+      status.textContent = "Donation changed elsewhere. Your edits have been preserved.";
+      alert("This donation changed elsewhere. Copy your unsaved edits, cancel editing, refresh the page and review the latest version before retrying.");
+      return;
+    }
+
     if (!response.ok) {
       throw new Error(
         result.error ||
@@ -1187,6 +1618,25 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
       );
     }
 
+    if (isEditing && !verifiedImpactDonationUpdate(
+      result, editingId, expectedUpdatedAt, isPublished
+    )) {
+      throw new Error("Update result could not be verified. Your edits are preserved. Review the latest donation before retrying.");
+    }
+
+    if (!isEditing && !verifiedImpactDonationCreate(
+      response.status, result, payload
+    )) {
+      throw new Error("Creation result could not be verified. Your form is preserved. Inspect donations before retrying.");
+    }
+
+    if (isEditing) {
+      updateConfirmed = true;
+    } else {
+      creationConfirmed = true;
+    }
+
+    impactDonationEditSnapshot = null;
     document.getElementById(
       "editingImpactDonationId"
     ).value = "";
@@ -1204,7 +1654,17 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
       "cancelImpactDonationEditBtn"
     ).style.display = "none";
 
-    await loadImpactDonations();
+    const refreshed = await loadImpactDonations();
+
+    if (!refreshed) {
+      const message = isEditing
+        ? "Donation updated, but the list could not be refreshed. Do not retry the update; refresh the page."
+        : "Donation added, but the list could not be refreshed. Do not retry the creation; refresh the page.";
+
+      status.textContent = message;
+      alert(message);
+      return;
+    }
 
     status.textContent =
       isEditing
@@ -1225,21 +1685,43 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
       error
     );
 
-    status.textContent =
-      isEditing
-        ? "Unable to update donation."
-        : "Unable to add donation.";
+    if (isEditing && updateConfirmed) {
+      const message =
+        "Donation update confirmed, but the interface could not be fully updated. Do not retry the update; refresh the page.";
 
-    alert(
-      error.message ||
-      (isEditing
-        ? "Unable to update this donation."
-        : "Unable to add this donation.")
-    );
+      status.textContent = message;
+      alert(message);
+    } else if (isEditing) {
+      status.textContent = "Unable to update donation.";
+
+      alert(
+        error.message ||
+        "Unable to update this donation."
+      );
+    } else if (creationConfirmed) {
+      const message =
+        "Donation creation confirmed, but the interface could not be fully updated. Do not retry the creation; refresh the page.";
+
+      status.textContent = message;
+      alert(message);
+    } else {
+      const message =
+        "Creation not confirmed. Inspect donations before retrying.";
+
+      status.textContent = message;
+
+      alert(
+        message +
+        "\n\nThe donation may already have been saved. Do not retry until you have checked the latest donations. Copy any unsaved form values before refreshing the page."
+      );
+    }
 
   } finally {
-    button.disabled = false;
-    button.textContent = "Add Donation";
+    setImpactDonationRequestInProgress(false);
+    button.textContent =
+      document.getElementById("editingImpactDonationId").value
+        ? "Update Donation"
+        : "Add Donation";
   }
 }
 
@@ -1385,6 +1867,8 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
     <button
       type="button"
       class="filter-btn"
+      data-impact-mutation
+      ${impactDonationRequestInProgress ? "disabled" : ""}
       onclick="editImpactDonation('${item.id}')"
     >
       Edit
@@ -1393,6 +1877,8 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
     <button
       type="button"
       class="filter-btn"
+      data-impact-mutation
+      ${impactDonationRequestInProgress ? "disabled" : ""}
       onclick="toggleImpactDonationPublication('${item.id}')"
     >
       ${item.is_published ? "Unpublish" : "Publish"}
@@ -1401,7 +1887,9 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
     <button
   type="button"
   class="delete-btn"
-  onclick="deleteImpactDonation('${item.id}')"
+  data-impact-mutation
+      ${impactDonationRequestInProgress ? "disabled" : ""}
+      onclick="deleteImpactDonation('${item.id}')"
 >
   Delete
 </button>
@@ -1498,6 +1986,12 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
 }
 
     function cancelImpactDonationEdit() {
+  if (impactDonationRequestInProgress) return;
+  resetImpactDonationEdit();
+}
+
+function resetImpactDonationEdit() {
+  impactDonationEditSnapshot = null;
   document.getElementById(
     "editingImpactDonationId"
   ).value = "";
@@ -1525,6 +2019,8 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
 }
 
     function editImpactDonation(id) {
+  if (impactDonationRequestInProgress) return;
+
   const donation = impactDonationsData.find(
     (item) => item.id === id
   );
@@ -1533,6 +2029,16 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
     alert("Donation not found.");
     return;
   }
+
+  if (!normalizeImpactDonationVersion(donation.updated_at)) {
+    alert("Donation version unavailable. Refresh the page before editing.");
+    return;
+  }
+
+  impactDonationEditSnapshot = {
+    id: donation.id,
+    updatedAt: donation.updated_at,
+  };
 
   document.getElementById("editingImpactDonationId").value =
     donation.id;
@@ -1584,12 +2090,23 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
 }
 
     async function deleteImpactDonation(id) {
+  if (impactDonationRequestInProgress) return;
+
   const donation = impactDonationsData.find(
     (item) => item.id === id
   );
 
   if (!donation) {
     alert("Donation not found.");
+    return;
+  }
+
+  // Capture the version shown in the list before confirming deletion.
+  // Keep the original timestamp, including PostgreSQL microseconds.
+  const expectedUpdatedAt = donation.updated_at;
+  const expectedVersion = normalizeImpactDonationVersion(expectedUpdatedAt);
+  if (!expectedVersion) {
+    alert("Donation version unavailable. Preserve any unsaved edits and refresh the page before deleting.");
     return;
   }
 
@@ -1601,8 +2118,15 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
     return;
   }
 
+  const deletingEditedDonation =
+    impactDonationEditSnapshot?.id === donation.id &&
+    document.getElementById("editingImpactDonationId").value === donation.id;
+
   const secondConfirmation = window.confirm(
-    `Final confirmation: permanently delete "${donation.title}"?`
+    `Final confirmation: permanently delete "${donation.title}"?` +
+    (deletingEditedDonation
+      ? "\n\nUnsaved changes to this donation will be discarded if deletion succeeds."
+      : "")
   );
 
   if (!secondConfirmation) {
@@ -1611,6 +2135,8 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
 
   const status =
     document.getElementById("impactDonationStatus");
+
+  setImpactDonationRequestInProgress(true);
 
   if (status) {
     status.textContent = "Deleting donation...";
@@ -1627,22 +2153,63 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
         },
         body: JSON.stringify({
           id: donation.id,
+          expectedUpdatedAt,
         }),
       }
     );
 
+    if (response.status === 409) {
+      const message =
+        "Donation changed elsewhere. Your edits have been preserved. Refresh and review the latest version before deleting.";
+      if (status) status.textContent = message;
+      alert("This donation changed elsewhere. Copy any unsaved edits, cancel editing if needed, refresh the page and review the latest version before retrying deletion.");
+      return;
+    }
+
+    if (response.status === 404) {
+      const message =
+        "Donation no longer found. Your edits have been preserved. Refresh and review the list.";
+      if (status) status.textContent = message;
+      alert("This donation no longer exists. Copy any unsaved edits before refreshing the page. Do not retry the deletion.");
+      return;
+    }
+
     const result = await response.json();
 
-    if (!response.ok) {
+    if (!response.ok || result?.success !== true) {
       throw new Error(
-        result.error ||
+        result?.error ||
         "Unable to delete impact donation."
       );
     }
 
-    cancelImpactDonationEdit();
+    const deletedDonation = result?.deletedDonation;
+    if (
+      deletedDonation?.id !== donation.id ||
+      deletedDonation.title !== donation.title ||
+      normalizeImpactDonationVersion(deletedDonation.updated_at) !== expectedVersion
+    ) {
+      throw new Error(
+        "Deletion result could not be verified. Your form is preserved. Inspect donations before retrying."
+      );
+    }
 
-    await loadImpactDonations();
+    // Only clear the form when the deleted donation is the active edit.
+    // Preserve unrelated edits and unfinished creation forms.
+    if (deletingEditedDonation) {
+      resetImpactDonationEdit();
+    }
+
+    const refreshed = await loadImpactDonations();
+
+    if (!refreshed) {
+      const message =
+        "Donation deleted, but the list could not be refreshed. Do not retry the deletion. Copy any unsaved edits before refreshing the page.";
+
+      if (status) status.textContent = message;
+      alert(message);
+      return;
+    }
 
     if (status) {
       status.textContent =
@@ -1657,25 +2224,31 @@ const IMPACT_DONATIONS_PER_PAGE = 10;
       error
     );
 
-    if (status) {
-      status.textContent =
-        "Unable to delete donation.";
-    }
-
-    alert(
-      error.message ||
-      "Unable to delete this donation."
-    );
+    const message =
+      "Deletion not confirmed. Your edits have been preserved. Inspect donations before retrying.";
+    if (status) status.textContent = message;
+    alert(message);
+  } finally {
+    setImpactDonationRequestInProgress(false);
   }
 }
 
 async function toggleImpactDonationPublication(id) {
+  if (impactDonationRequestInProgress) return;
+
   const donation = impactDonationsData.find(
     (item) => item.id === id
   );
 
   if (!donation) {
     alert("Donation not found.");
+    return;
+  }
+
+  const expectedUpdatedAt = donation.updated_at;
+
+  if (!normalizeImpactDonationVersion(expectedUpdatedAt)) {
+    alert("Donation version unavailable. Refresh the page before changing publication.");
     return;
   }
 
@@ -1696,12 +2269,16 @@ async function toggleImpactDonationPublication(id) {
   const status =
     document.getElementById("impactDonationStatus");
 
+  setImpactDonationRequestInProgress(true);
+
   if (status) {
     status.textContent =
       nextPublishedState
         ? "Publishing donation..."
         : "Unpublishing donation...";
   }
+
+  let publicationConfirmed = false;
 
   try {
     const response = await fetch(
@@ -1714,6 +2291,7 @@ async function toggleImpactDonationPublication(id) {
         },
         body: JSON.stringify({
           id: donation.id,
+          expectedUpdatedAt,
           title: donation.title,
           organizationName: donation.organization_name,
           cause: donation.cause,
@@ -1728,6 +2306,12 @@ async function toggleImpactDonationPublication(id) {
 
     const result = await response.json();
 
+    if (response.status === 409) {
+      status.textContent = "Donation changed elsewhere. Review the latest version.";
+      alert("This donation changed elsewhere. Preserve any unsaved form edits, refresh the page and review the latest version before retrying.");
+      return;
+    }
+
     if (!response.ok) {
       throw new Error(
         result.error ||
@@ -1735,7 +2319,25 @@ async function toggleImpactDonationPublication(id) {
       );
     }
 
-    await loadImpactDonations();
+    if (!verifiedImpactDonationUpdate(
+      result, donation.id, expectedUpdatedAt, nextPublishedState
+    )) {
+      throw new Error("Update result could not be verified. Review the latest donation before retrying.");
+    }
+
+    publicationConfirmed = true;
+
+    const refreshed = await loadImpactDonations();
+
+    if (!refreshed) {
+      const message =
+        (nextPublishedState ? "Donation published" : "Donation unpublished") +
+        ", but the list could not be refreshed. Do not retry the publication change. Copy any unsaved edits before refreshing the page.";
+
+      if (status) status.textContent = message;
+      alert(message);
+      return;
+    }
 
     if (status) {
       status.textContent =
@@ -1745,6 +2347,18 @@ async function toggleImpactDonationPublication(id) {
     }
 
   } catch (error) {
+    if (publicationConfirmed) {
+      const message =
+        (nextPublishedState
+          ? "Donation publication confirmed"
+          : "Donation unpublication confirmed") +
+        ", but the interface could not be fully updated. Do not retry the publication change. Copy any unsaved edits before refreshing the page.";
+
+      if (status) status.textContent = message;
+      alert(message);
+      return;
+    }
+
     console.error(
       "Impact donation publication update error:",
       error
@@ -1759,6 +2373,8 @@ async function toggleImpactDonationPublication(id) {
       error.message ||
       "Unable to update this donation."
     );
+  } finally {
+    setImpactDonationRequestInProgress(false);
   }
 }
 
@@ -2032,7 +2648,7 @@ async function toggleImpactDonationPublication(id) {
     document.getElementById("count-rejected").textContent = "—";
   }
 }
-    
+
     async function loadSubmissions(statusFilter = "pending", roomFilter = "ALL", aiFilter = "ALL") {
   grid.innerHTML = "";
   statusBox.textContent = "Loading submissions...";
