@@ -80,6 +80,7 @@ export function getSubmissionImageUrl(imageFileName) {
 
 export async function loadApprovedSubmissionsForSlots(slots) {
   const submissionIds = slots
+    .filter((slot) => slot?.status === "submitted")
     .map((slot) => slot.submission_id)
     .filter(Boolean);
 

@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { supabase } from "./supabaseClient.js";
 import * as THREE from "three";
+import { readLiveRoomPhotos, readCurrentLivePhoto } from "./liveRoomPhotoData.js";
 
 function parseSlotCode(slotCode) {
   if (!slotCode) return null;
@@ -182,48 +183,67 @@ img.src = imageUrl;
   );
 }
 
-const photoCacheByRoom = {};
+// Keep the GPU texture cache above, but never fall back to stale records.
 export default function LivePhotoWall({ room = "Identity", onPhotoSelect }) {
-  const [photos, setPhotos] = useState(() => photoCacheByRoom[room] || []);
- 
-  useEffect(() => {
-    async function loadPhotos() {
-      const { data, error } = await supabase
-        .from("submissions")
-        .select("*")
-        .eq("room", room)
-        .eq("approval_status", "approved")
-        .limit(50);
+  const [snapshot, setSnapshot] = useState({ room: null, photos: [] });
+  const photos = snapshot.room === room ? snapshot.photos : [];
+  const loadSequence = useRef(0);
+  const selectSequence = useRef(0);
+  const reload = useRef(null);
+  const currentRoom = useRef(room);
+  currentRoom.current = room;
 
-      if (error) {
-  console.error("Supabase error:", error);
-  setPhotos(photoCacheByRoom[room] || []);
-  return;
-}
-     
-      if (data && data.length > 0) {
-        photoCacheByRoom[room] = data;
-        setPhotos(data);
-      } else {
-        console.warn("No photos returned, using cache", { room });
-        setPhotos(photoCacheByRoom[room] || []);
+  useEffect(() => {
+    let active = true;
+    async function loadPhotos() {
+      const request = ++loadSequence.current;
+      selectSequence.current += 1;
+      setSnapshot({ room, photos: [] });
+      try {
+        const data = await readLiveRoomPhotos(supabase, room);
+        if (active && request === loadSequence.current && currentRoom.current === room) {
+          setSnapshot({ room, photos: data });
+        }
+      } catch {
+        if (active && request === loadSequence.current && currentRoom.current === room) {
+          setSnapshot({ room, photos: [] });
+        }
       }
     }
-
-
+    reload.current = loadPhotos;
     loadPhotos();
+    window.addEventListener("focus", loadPhotos);
+    return () => {
+      active = false;
+      loadSequence.current += 1;
+      selectSequence.current += 1;
+      window.removeEventListener("focus", loadPhotos);
+      if (reload.current === loadPhotos) reload.current = null;
+    };
   }, [room]);
-    
+
+  async function selectLivePhoto(item) {
+    const request = ++selectSequence.current;
+    let current;
+    try {
+      current = await readCurrentLivePhoto(supabase, room, item);
+    } catch {
+      current = null;
+    }
+    if (request !== selectSequence.current || currentRoom.current !== room) return;
+    if (current) onPhotoSelect?.(current);
+    else reload.current?.();
+  }
+
   return (
-  <>
-        {photos.map((item) => (
-      <LivePhoto
-        key={item.id || item.submission_id}
-        item={item}
-        onSelect={onPhotoSelect}
-      />
-    ))}
-        
-  </>
-);
+    <>
+      {photos.map((item) => (
+        <LivePhoto
+          key={item.id || item.submission_id}
+          item={item}
+          onSelect={selectLivePhoto}
+        />
+      ))}
+    </>
+  );
 }

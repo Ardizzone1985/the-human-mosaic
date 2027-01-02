@@ -1,9 +1,5 @@
 import { createClient } from "@supabase/supabase-js";
-
-const supabaseAdmin = createClient(
-  process.env.SUPABASE_URL,
-  process.env.SUPABASE_SERVICE_ROLE_KEY
-);
+import { sendSubmissionNotification } from "../lib/submission-notifications.js";
 
 const ALLOWED_ORIGIN =
   "https://the-human-mosaic-immersive-app.vercel.app";
@@ -35,6 +31,7 @@ function cleanText(value, maximumLength = 500) {
 
 export default async function handler(req, res) {
   setCorsHeaders(res);
+  res.setHeader("Cache-Control", "private, no-store");
 
   if (req.method === "OPTIONS") {
     return res.status(204).end();
@@ -46,9 +43,17 @@ export default async function handler(req, res) {
     });
   }
 
+  if (process.env.VERCEL_ENV !== "production") {
+    return res.status(503).json({ error: "Production endpoint only" });
+  }
+
+  if (req.headers?.origin !== ALLOWED_ORIGIN) {
+    return res.status(403).json({ error: "Origin not allowed" });
+  }
+
   try {
     const authorization =
-      req.headers.authorization || "";
+      typeof req.headers.authorization === "string" ? req.headers.authorization : "";
 
     const accessToken =
       authorization.startsWith("Bearer ")
@@ -60,6 +65,11 @@ export default async function handler(req, res) {
         error: "Authentication required",
       });
     }
+
+    const supabaseAdmin = createClient(
+      process.env.SUPABASE_URL,
+      process.env.SUPABASE_SERVICE_ROLE_KEY
+    );
 
     const {
       data: { user },
@@ -280,6 +290,21 @@ if (
   );
 }
 
+// A committed replacement remains successful even if its receipt cannot be sent.
+let notificationStatus = "ineligible";
+try {
+  if (result.submission_id === safeSubmissionId) {
+    const notification = await sendSubmissionNotification({
+      supabase: supabaseAdmin, submissionId: result.submission_id,
+      kind: "replacement_submitted", expectedOwnerId: user.id,
+      expectedImageFileName: safeImageFileName,
+    });
+    notificationStatus = notification.status;
+  }
+} catch {
+  notificationStatus = "needs_review";
+}
+
 return res.status(200).json({
   success: true,
   submissionId:
@@ -288,6 +313,7 @@ return res.status(200).json({
     result.slot_code,
   slotStatus:
     result.slot_status,
+  notificationStatus,
 });
   } catch (error) {
     console.error(

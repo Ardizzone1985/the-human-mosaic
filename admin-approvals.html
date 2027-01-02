@@ -4,7 +4,6 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
   <title>Admin Approvals – The Human Mosaic</title>
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <style>
     * { box-sizing: border-box; }
 
@@ -690,6 +689,23 @@
   ></div>
 </div>
 
+    <section id="removalJournal" style="border:1px solid #444;border-radius:12px;padding:16px;margin:18px 0;">
+      <h2 style="margin-top:0;">Permanent Photo Removals</h2>
+      <p>Review removed contributions, slot holds and outstanding image cleanup. Payment and refund decisions remain separate.</p>
+      <div id="removalNotice" role="status" aria-live="polite"></div>
+      <div id="localRemovalRequests"></div>
+      <div id="localHoldRequests"></div>
+      <div style="display:flex;flex-wrap:wrap;gap:8px;margin:12px 0;">
+        <button type="button" class="open-btn" id="refreshRemovalJournal">Refresh Removal Journal</button>
+        <button type="button" class="open-btn" id="nextRemovalJournal" hidden>Next Page</button>
+        <label for="removalLookupId">Request ID</label>
+        <input id="removalLookupId" type="text" autocomplete="off" spellcheck="false" maxlength="36" style="min-width:0;width:280px;max-width:100%;">
+        <button type="button" class="open-btn" id="lookupRemovalBtn">Find Request</button>
+      </div>
+      <div id="removalJournalStatus" role="status">Open the journal to read recorded removals.</div>
+      <div id="removalJournalList" style="display:grid;gap:10px;margin-top:12px;"></div>
+    </section>
+
     <div id="status" class="status">Loading submissions...</div>
 
     <div class="status-filters" style="display:flex; gap:12px; flex-wrap:wrap; margin-bottom:16px;">
@@ -765,13 +781,28 @@
   </div>
 </div>
 
+<!-- Permanent removal: independent from the Reject / replacement workflow. -->
+<dialog id="permanentRemovalDialog" aria-labelledby="permanentRemovalTitle" style="width:min(540px,90vw);border:1px solid #555;border-radius:12px;background:#1a1a1a;color:#fff;padding:22px;box-sizing:border-box;">
+  <h2 id="permanentRemovalTitle">Permanently Remove Photo</h2>
+  <div id="permanentRemovalTarget"></div>
+  <p>This removes the contribution, invalidates its certificate and ends participation for that photo. Linked positions are released only when safe; others are held for review. Image cleanup is verified separately. This does not issue a refund or override statutory rights.</p>
+  <p id="permanentRemovalRecovery"></p>
+  <label for="permanentRemovalReason">Authorized removal reason</label>
+  <select id="permanentRemovalReason" style="display:block;width:100%;margin:8px 0 16px;">
+    <option value="">Select a reason</option>
+    <option value="verified_participant_request">Verified participant removal request</option>
+    <option value="authorized_administrative_removal">Authorized administrative removal</option>
+  </select>
+  <label for="permanentRemovalConfirmText">Type REMOVE to confirm irreversible removal</label>
+  <input id="permanentRemovalConfirmText" type="text" autocomplete="off" spellcheck="false" style="display:block;width:100%;box-sizing:border-box;margin:8px 0 16px;">
+  <div class="reject-modal-actions">
+    <button type="button" class="open-btn" id="cancelPermanentRemoval">Cancel</button>
+    <button type="button" class="delete-btn" id="confirmPermanentRemoval">Remove Permanently</button>
+  </div>
+</dialog>
+
   <script>
     const SUPABASE_URL = "https://cqpujmwfiqbwdsmuwkmb.supabase.co";
-    const SUPABASE_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImNxcHVqbXdmaXFid2RzbXV3a21iIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzQyOTMzODAsImV4cCI6MjA4OTg2OTM4MH0.lW9zvuBYYvrCvUoVApTCh0-ITuXwescPv3qJg1lNDDY";
-    const BUCKET = "images";
-
-    const supabaseClient = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
-
     let projectNewsSaveInProgress = false;
 
 function setProjectNewsSaveState(isSaving) {
@@ -1154,80 +1185,65 @@ const rejectReason = document.getElementById("rejectReason");
 const cancelRejectBtn = document.getElementById("cancelRejectBtn");
 const confirmRejectBtn = document.getElementById("confirmRejectBtn");
 
-let pendingRejectSubmissionId = null;
-    let rejectModalMode = "reject";
+let pendingRejectSnapshot = null;
+let rejectModalMode = "reject";
+let currentRoom = "ALL";
+let currentStatus = "pending";
+let currentAi = "ALL";
 
-    let currentRoom = "ALL";
-    let currentStatus = "pending";
-    let currentAi = "ALL";
-
-  function openRejectModal(submissionId) {
-  pendingRejectSubmissionId = submissionId;
-  rejectModalMode = "reject";
-  rejectReason.selectedIndex = 0;
-  confirmRejectBtn.textContent = "Reject & Send Email";
-  rejectModal.hidden = false;
-}
-
-    function openResendReplacementModal(submissionId) {
-  pendingRejectSubmissionId = submissionId;
-  rejectModalMode = "resend";
-  rejectReason.selectedIndex = 0;
-  confirmRejectBtn.textContent = "Resend Email";
+function openRejectModal(snapshot, mode = "reject") {
+  if (!isCurrentSubmission(snapshot) || submissionActionInProgress) return;
+  if (mode === "reject" ? snapshot.approval_status === "rejected" : snapshot.approval_status !== "rejected") return;
+  pendingRejectSnapshot = snapshot;
+  rejectModalMode = mode;
+  const historical = mode === "resend" && snapshot.review_rejection_reason === null;
+  const saved = mode === "resend" && !historical;
+  if (saved && !SUBMISSION_REJECTION_REASONS.has(snapshot.review_rejection_reason)) {
+    pendingRejectSnapshot = null;
+    alert("Saved review reason is unavailable. Refresh and review.");
+    return;
+  }
+  rejectReason.selectedIndex = -1;
+  if (saved) rejectReason.value = snapshot.review_rejection_reason;
+  rejectReason.disabled = saved;
+  rejectModal.querySelector("h2").textContent = mode === "resend" ? "Resend Replacement Email" : "Reject Submission";
+  rejectModal.querySelector("p").textContent = saved
+    ? "The original saved reason will be used. This does not change the review decision."
+    : historical
+      ? "This historical rejection has no saved reason. Select the original reason for this email only."
+      : "Select the reason that will be saved with the decision and included in the replacement email.";
+  confirmRejectBtn.textContent = mode === "resend" ? "Resend Email" : "Reject & Send Email";
   rejectModal.hidden = false;
 }
 
 function closeRejectModal() {
-  pendingRejectSubmissionId = null;
+  pendingRejectSnapshot = null;
   rejectModal.hidden = true;
+  rejectReason.disabled = false;
+  confirmRejectBtn.disabled = false;
 }
 
 cancelRejectBtn.addEventListener("click", closeRejectModal);
-
-    confirmRejectBtn.addEventListener("click", async () => {
-  const submissionId = pendingRejectSubmissionId;
-  const cleanRejectionReason =
-    rejectReason.value.trim();
-
-  if (!submissionId || !cleanRejectionReason) {
+confirmRejectBtn.addEventListener("click", async () => {
+  const snapshot = pendingRejectSnapshot;
+  const mode = rejectModalMode;
+  if (!isCurrentSubmission(snapshot) || submissionActionInProgress) {
+    closeRejectModal();
+    return;
+  }
+  const reason = rejectReason.value;
+  if (!SUBMISSION_REJECTION_REASONS.has(reason)) {
     alert("Please select a valid rejection reason.");
     return;
   }
-
-  confirmRejectBtn.disabled = true;
-  confirmRejectBtn.textContent = "Sending...";
-
-  try {
-    if (rejectModalMode === "resend") {
-      await resendReplacementEmail(
-        submissionId,
-        cleanRejectionReason
-      );
-
-      alert(
-        "Replacement email sent successfully ✅"
-      );
-    } else {
-      await rejectSubmission(
-        submissionId,
-        cleanRejectionReason
-      );
-    }
-
-    closeRejectModal();
-  } catch (err) {
-    console.error("Replacement email error:", err);
-
-    alert(
-      err.message ||
-        "Unable to send the replacement email."
-    );
-  } finally {
-    confirmRejectBtn.disabled = false;
-    confirmRejectBtn.textContent =
-      rejectModalMode === "resend"
-        ? "Resend Email"
-        : "Reject & Send Email";
+  // Close the dialog once, before dispatch. The global action lock prevents
+  // duplicate operations, including cards rendered during a pending request.
+  closeRejectModal();
+  if (mode === "resend") {
+    const historicalReason = snapshot.review_rejection_reason === null ? reason : null;
+    await resendSubmissionNotification(snapshot, historicalReason);
+  } else {
+    await submitReview(snapshot, "reject", reason);
   }
 });
 
@@ -2380,158 +2396,47 @@ async function toggleImpactDonationPublication(id) {
 
     async function loadPhotoCommentsModeration() {
   commentsModerationStatus.textContent = "Loading comments...";
-  commentsModerationList.innerHTML = "";
-
+  commentsModerationList.replaceChildren();
   try {
-    const response = await fetch(
-      "/api/admin-login?action=comments",
-      {
-        method: "GET",
-        credentials: "same-origin",
-      }
-    );
-
+    const response = await fetch("/api/admin-login?action=comments", {
+      method:"GET",credentials:"same-origin",cache:"no-store"
+    });
     const result = await response.json();
-
-    if (!response.ok) {
-      throw new Error(
-        result.error || "Unable to load comments."
-      );
-    }
-
-    const comments = result.comments || [];
-
-    const pendingComments = comments.filter(
-      (item) => item.approval_status === "pending"
-    );
-
-    commentPendingCount.textContent =
-      pendingComments.length.toLocaleString();
-
-    if (pendingComments.length === 0) {
-      commentsModerationStatus.textContent =
-        "No pending photo comments.";
-
-      commentsModerationList.innerHTML = `
-        <div style="
-          border:1px solid #e5e5e5;
-          border-radius:14px;
-          padding:16px;
-          background:#fcfcfb;
-          color:#666;
-        ">
-          No comments currently require review.
-        </div>
-      `;
-
+    if (!response.ok || result?.success !== true || !Array.isArray(result.comments)) throw new Error("Unavailable");
+    const pending = result.comments.filter(item => item && item.approval_status === "pending");
+    commentPendingCount.textContent = pending.length.toLocaleString();
+    commentsModerationStatus.textContent = pending.length ? pending.length + " pending comment(s)" : "No pending photo comments.";
+    if (!pending.length) {
+      const empty = adminNode("div", "", "No comments currently require review.");
+      empty.style.cssText = "border:1px solid #e5e5e5;border-radius:14px;padding:16px;background:#fcfcfb;color:#666";
+      commentsModerationList.append(empty);
       return;
     }
-
-    commentsModerationStatus.textContent =
-      `${pendingComments.length} pending comment(s)`;
-
-    commentsModerationList.innerHTML =
-      pendingComments.map((item) => {
-        const categories =
-          item.moderation_categories || {};
-
-        const flaggedCategories = Object.entries(categories)
-          .filter(([, value]) => value === true)
-          .map(([key]) => key);
-
-        const categoryText =
-          flaggedCategories.length > 0
-            ? flaggedCategories.join(", ")
-            : "No flagged categories";
-
-        return `
-          <div style="
-            border:1px solid #ddd;
-            border-radius:16px;
-            padding:16px;
-            background:#fcfcfb;
-          ">
-            <div class="badges">
-              <span class="badge badge-status-pending">
-                Pending
-              </span>
-
-              ${
-                item.moderation_flagged
-                  ? `
-                    <span class="badge badge-status-rejected">
-                      AI Flagged
-                    </span>
-                  `
-                  : `
-                    <span class="badge badge-status-approved">
-                      AI Safe
-                    </span>
-                  `
-              }
-            </div>
-
-            <div class="meta">
-              <strong>Comment:</strong>
-            </div>
-
-            <div class="note-preview">
-              ${item.comment || "—"}
-            </div>
-
-            <div class="meta" style="margin-top:12px;">
-              <strong>Submission ID:</strong>
-              ${item.submission_id || "—"}
-            </div>
-
-            <div class="meta">
-              <strong>User ID:</strong>
-              ${item.user_id || "—"}
-            </div>
-
-            <div class="meta">
-              <strong>Submitted:</strong>
-              ${formatDate(item.created_at)}
-            </div>
-
-            <div class="meta">
-              <strong>AI Model:</strong>
-              ${item.moderation_model || "—"}
-            </div>
-
-            <div class="meta">
-              <strong>Flagged Categories:</strong>
-              ${categoryText}
-            </div>
-
-            <div class="actions" style="margin-top:16px;">
-  <button
-    class="approve-btn"
-    onclick="moderatePhotoComment('${item.id}', 'approve')"
-  >
-    Approve
-  </button>
-
-  <button
-    class="delete-btn"
-    onclick="moderatePhotoComment('${item.id}', 'reject')"
-  >
-    Reject
-  </button>
-</div>
-          </div>
-        `;
-      }).join("");
-
-  } catch (error) {
-    console.error(
-      "Photo comments moderation load error:",
-      error
-    );
-
-    commentsModerationStatus.textContent =
-      "Unable to load photo comments.";
-
+    for (const item of pending) {
+      const card = adminNode("div");
+      card.style.cssText = "border:1px solid #ddd;border-radius:16px;padding:16px;background:#fcfcfb";
+      const badges = adminNode("div","badges");
+      badges.append(adminBadge("badge-status-pending","Pending"),
+        adminBadge(item.moderation_flagged ? "badge-status-rejected" : "badge-status-approved",item.moderation_flagged ? "AI Flagged" : "AI Safe"));
+      const categories = item.moderation_categories && typeof item.moderation_categories === "object" ?
+        Object.entries(item.moderation_categories).filter(([,v])=>v===true).map(([k])=>k).join(", ") : "";
+      card.append(badges,adminNode("div","meta","Comment:"),adminNode("div","note-preview",adminText(item.comment)),
+        adminMeta("Submission ID",item.submission_id),adminMeta("User ID",item.user_id),
+        adminMeta("Submitted",formatDate(item.created_at)),adminMeta("AI Model",item.moderation_model),
+        adminMeta("Flagged Categories",categories || "No flagged categories"));
+      if ((typeof item.id === "string" && (SUBMISSION_ID_PATTERN.test(item.id) || /^[1-9][0-9]{0,18}$/.test(item.id))) ||
+          (Number.isSafeInteger(item.id) && item.id > 0)) {
+        const actions = adminNode("div","actions");
+        actions.style.marginTop = "16px";
+        actions.append(adminButton("approve-btn","Approve",()=>moderatePhotoComment(item.id,"approve")),
+          adminButton("delete-btn","Reject",()=>moderatePhotoComment(item.id,"reject")));
+        card.append(actions);
+      }
+      commentsModerationList.append(card);
+    }
+  } catch {
+    commentsModerationList.replaceChildren();
+    commentsModerationStatus.textContent = "Unable to load photo comments.";
     commentPendingCount.textContent = "—";
   }
 }
@@ -2649,580 +2554,980 @@ async function toggleImpactDonationPublication(id) {
   }
 }
 
-    async function loadSubmissions(statusFilter = "pending", roomFilter = "ALL", aiFilter = "ALL") {
-  grid.innerHTML = "";
-  statusBox.textContent = "Loading submissions...";
-  
-      let data = [];
-      let error = null;
+    // Administrative submission actions. No direct client database or storage writes.
+const SUBMISSION_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const SUBMISSION_REJECTION_REASONS = new Set([
+  "The image does not comply with The Human Mosaic Community Guidelines.",
+  "The image does not match the selected room or theme.",
+  "The image quality is too low, blurry, or unsuitable for display.",
+  "The image contains content that cannot be accepted for publication."
+]);
+let submissionLoadSequence = 0;
+let submissionsLoading = false;
+let submissionActionInProgress = false;
+const visibleSubmissionSnapshots = new Map();
 
-      try {
-        const params = new URLSearchParams({
-          action: "submissions",
-          status: statusFilter,
-          room: roomFilter,
-        });
-
-        const response = await fetch(
-          `/api/admin-login?${params.toString()}`,
-          {
-            method: "GET",
-            credentials: "same-origin",
-            cache: "no-store",
-          }
-        );
-
-        const result = await response.json();
-
-        if (!response.ok || !result.success) {
-          throw new Error(
-            result.error || "Failed to load submissions"
-          );
-        }
-
-        data = result.submissions || [];
-      } catch (fetchError) {
-        error = fetchError;
-      }
-
-  if (error) {
-    console.error("Admin load error:", error);
-    statusBox.textContent = "Error loading submissions.";
-    return;
-  }
-
-  let filteredData = data || [];
-
-  if (aiFilter !== "ALL") {
-    filteredData = filteredData.filter(item =>
-      item.moderation_status === aiFilter || item.image_moderation_status === aiFilter
-    );
-  }
-
-  if (!filteredData || filteredData.length === 0) {
-    statusBox.textContent =
-      roomFilter === "ALL"
-        ? `No ${statusFilter} submissions for AI filter "${aiFilter}".`
-        : `No ${statusFilter} submissions for ${roomFilter} with AI filter "${aiFilter}".`;
-    return;
-  }
-
-  statusBox.textContent =
-    roomFilter === "ALL"
-      ? `${filteredData.length} ${statusFilter} submission(s)`
-      : `${filteredData.length} ${statusFilter} submission(s) in ${roomFilter}`;
-
-  filteredData.forEach(item => {
-    const { data: imgData } = supabaseClient
-      .storage
-      .from(BUCKET)
-      .getPublicUrl(item.image_file_name);
-
-    const showApprove = item.approval_status !== "approved";
-    const showReject = item.approval_status !== "rejected";
-
-    const showResendReplacementEmail =
-  item.approval_status === "rejected";
-
-    const card = document.createElement("div");
-    card.className = "card";
-
-    card.innerHTML = `
-      <img src="${imgData.publicUrl}" alt="Submission image" onclick="window.open('${imgData.publicUrl}', '_blank')" />
-      <div class="card-body">
-        <div class="badges">
-          <span class="badge ${getRoomBadgeClass(item.room)}">${item.room || "Unknown room"}</span>
-          <span class="badge ${getStatusBadgeClass(item.approval_status)}">${item.approval_status || "unknown"}</span>
-          <span class="badge ${getModerationBadgeClass(item.moderation_status)}">AI Note: ${item.moderation_status || "safe"}</span>
-          <span class="badge ${getModerationBadgeClass(item.image_moderation_status)}">AI Image: ${item.image_moderation_status || "safe"}</span>
-                  </div>
-
-        <div class="meta"><strong>Name:</strong> ${item.full_name || "—"}</div>
-        <div class="meta"><strong>Slot:</strong> ${item.slot_code || "—"}</div>
-        <div class="meta"><strong>Submission ID:</strong> ${item.submission_id || "—"}</div>
-        <div class="meta"><strong>Submitted:</strong> ${formatDate(item.created_at)}</div>
-
-        <div class="note-preview">
-          <div class="note-label">Optional Note</div>
-          <div>${item.note && item.note.trim() ? item.note : "No note provided."}</div>
-        </div>
-
-        <div class="note-preview">
-          <div class="note-label">AI Moderation</div>
-          <div>${item.moderation_reason && item.moderation_reason.trim() ? item.moderation_reason : "No moderation notes."}</div>
-        </div>
-
-        <div class="note-preview">
-          <div class="note-label">AI Image Moderation</div>
-          <div>${item.image_moderation_reason && item.image_moderation_reason.trim() ? item.image_moderation_reason : "No image moderation notes."}</div>
-        </div>
-
-        <div class="card-top-actions">
-  <a class="open-btn" href="${imgData.publicUrl}" target="_blank">Open image</a>
-  <button class="download-btn" onclick="downloadCertificate('${item.submission_id}')">Download Certificate</button>
-  <button class="resend-btn" onclick="resendCertificate('${item.submission_id}')">
-  Resend Certificate
-</button>
-</div>
-
-        <div class="actions">
-  ${showApprove ? `<button class="approve-btn" onclick="approveSubmission('${item.submission_id}')">Approve</button>` : ""}
-  ${showReject ? `<button class="reject-btn" onclick="openRejectModal('${item.submission_id}')">Reject</button>` : ""}
-
-${showResendReplacementEmail ? `
-  <button
-    class="reject-btn"
-    onclick="openResendReplacementModal('${item.submission_id}')"
-  >
-    Resend Replacement Email
-  </button>
-` : ""}
-  
-  <button class="delete-btn" onclick="deletePhotoAndFreeSlot('${item.submission_id}', '${item.image_file_name}', '${item.slot_code}')">
-    Delete Photo + Free Slot
-  </button>
-</div>
-      </div>
-    `;
-
-    grid.appendChild(card);
+function adminNode(tag, className = "", value) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (value !== undefined) node.textContent = String(value);
+  return node;
+}
+function adminText(value, fallback = "—") {
+  return typeof value === "string" && value.trim() ? value : fallback;
+}
+function adminMeta(label, value) {
+  const row = adminNode("div", "meta");
+  row.append(adminNode("strong", "", label + ":"), document.createTextNode(" " + adminText(value)));
+  return row;
+}
+function adminNote(label, value, fallback) {
+  const note = adminNode("div", "note-preview");
+  note.append(adminNode("div", "note-label", label), adminNode("div", "", adminText(value, fallback)));
+  return note;
+}
+function adminBadge(className, value) {
+  return adminNode("span", "badge " + className, value);
+}
+function adminButton(className, label, action) {
+  const button = adminNode("button", className, label);
+  button.type = "button";
+  if (action) button.addEventListener("click", action);
+  return button;
+}
+function safeSubmissionImage(path) {
+  if (typeof path !== "string" || !path.trim() || path.length > 500 ||
+      path.startsWith("/") || path.includes("\\") || /[\p{Cc}]/u.test(path) ||
+      /^[a-z][a-z0-9+.-]*:/i.test(path)) return null;
+  const parts = path.split("/");
+  if (parts.some(p => !p || p === "." || p === "..")) return null;
+  try {
+    return SUPABASE_URL + "/storage/v1/object/public/images/" + parts.map(encodeURIComponent).join("/");
+  } catch { return null; }
+}
+function makeSubmissionSnapshot(item, expectedStatus, expectedRoom) {
+  if (!item || typeof item !== "object" || typeof item.submission_id !== "string" ||
+      !SUBMISSION_ID_PATTERN.test(item.submission_id) ||
+      item.approval_status !== expectedStatus ||
+      !["Identity","Love","Creativity"].includes(item.room) ||
+      (expectedRoom !== "ALL" && item.room !== expectedRoom) ||
+      typeof item.slot_code !== "string" || !item.slot_code ||
+      !Number.isInteger(item.review_version) || item.review_version < 0 ||
+      item.review_version >= 2147483647 ||
+      !(item.review_rejection_reason === null || SUBMISSION_REJECTION_REASONS.has(item.review_rejection_reason))) return null;
+  return Object.freeze({
+    submission_id: item.submission_id, review_version: item.review_version,
+    approval_status: item.approval_status, slot_code: item.slot_code,
+    review_rejection_reason: item.review_rejection_reason
   });
 }
-
-   async function approveSubmission(submissionId) {
-  const { data: submission, error: fetchError } = await supabaseClient
-    .from("submissions")
-    .select("submission_id, full_name, email, country, room, wall, section, spot, slot_code")
-    .eq("submission_id", submissionId)
-    .single();
-
-  if (fetchError || !submission) {
-    alert("Unable to load submission data.");
-    console.error(fetchError);
-    return;
-  }
-
-  const { data: slot, error: slotError } = await supabaseClient
-  .from("slots")
-  .select("payment_confirmed, section_number, view_number, row_number, col_number, wall")
-  .eq("slot_code", submission.slot_code)
-  .single();
-
-  if (slotError || !slot) {
-    alert("Unable to verify payment status.");
-    console.error(slotError);
-    return;
-  }
-
-  if (!slot.payment_confirmed) {
-    alert("Cannot approve this submission because payment is not confirmed.");
-    return;
-  }
-
-     const wallOffset =
-  slot.wall === "Left Wall" ? 40 :
-  slot.wall === "Right Wall" ? 80 :
-  0;
-
-const position =
-  ((slot.section_number - 1) * 600) +
-  ((slot.view_number - 1) * 120) +
-  wallOffset +
-  ((slot.row_number - 1) * 10) +
-  slot.col_number;
-
-  const { error } = await supabaseClient
-    .from("submissions")
-    .update({
-      approval_status: "approved",
-      approved_at: new Date().toISOString()
-    })
-    .eq("submission_id", submissionId);
-
-  if (error) {
-    alert("Approve error");
-    console.error(error);
-    return;
-  }
-
-  try {
-    await fetch("/api/send-email", {
-  method: "POST",
-  headers: {
-    "Content-Type": "application/json"
-  },
-  body: JSON.stringify({
-  submissionId: submission.submission_id,
-  fullName: submission.full_name,
-  email: submission.email,
-  country: submission.country,
-  room: submission.room,
-  wall: submission.wall,
-  section: slot.section_number,
-  view: slot.view_number,
-  position: position,
-  spot: submission.spot
-})
-});
-  } catch (err) {
-    console.error("Email send error:", err);
-  }
-
-  await loadSubmissions(currentStatus, currentRoom, currentAi);
-  await loadAdminStats();
+function isCurrentSubmission(snapshot) {
+  return !!snapshot && !confirmedRemovedIds.has(snapshot.submission_id) && !submissionsLoading && visibleSubmissionSnapshots.get(snapshot.submission_id) === snapshot;
 }
-
-    async function resendCertificate(submissionId) {
-  try {
-    const { data: submission, error } = await supabaseClient
-      .from("submissions")
-      .select("submission_id, full_name, email, country, room, wall, section, spot, slot_code")
-      .eq("submission_id", submissionId)
-      .single();
-
-    if (error || !submission) {
-      alert("Unable to load submission data.");
-      console.error(error);
-      return;
+function syncSubmissionButtons() {
+  grid.querySelectorAll("button[data-submission-action]").forEach(button => {
+    const snapshot = visibleSubmissionSnapshots.get(button.closest(".card")?.dataset.submissionId);
+    let unresolved = false;
+    if (snapshot) {
+      try { unresolved = !!getRemovalIntent(snapshot); }
+      catch { unresolved = true; }
     }
-
-    const { data: slot, error: slotError } = await supabaseClient
-      .from("slots")
-      .select("section_number, view_number, row_number, col_number, wall")
-      .eq("slot_code", submission.slot_code)
-      .single();
-
-    if (slotError || !slot) {
-      alert("Unable to load Gallery V2 position data.");
-      console.error(slotError);
-      return;
+    if (button.dataset.removalAction === "true" && snapshot && !submissionActionInProgress) {
+      button.textContent = unresolved ? "Resume Removal" : "Permanently Remove Photo";
     }
-
-    const wallOffset =
-      slot.wall === "Left Wall" ? 40 :
-      slot.wall === "Right Wall" ? 80 :
-      0;
-
-    const position =
-      ((slot.section_number - 1) * 600) +
-      ((slot.view_number - 1) * 120) +
-      wallOffset +
-      ((slot.row_number - 1) * 10) +
-      slot.col_number;
-
-    const res = await fetch("/api/send-email", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        submissionId: submission.submission_id,
-        fullName: submission.full_name,
-        email: submission.email,
-        country: submission.country,
-        room: submission.room,
-        wall: submission.wall,
-        section: slot.section_number,
-        view: slot.view_number,
-        position: position,
-        spot: submission.spot
-      })
-    });
-
-    if (!res.ok) {
-      throw new Error("Email resend failed");
-    }
-
-    alert("Certificate sent again successfully ✅");
-
-  } catch (err) {
-    console.error(err);
-    alert("Error sending certificate ❌");
-  }
+    button.disabled = submissionsLoading || submissionActionInProgress || !snapshot ||
+      confirmedRemovedIds.has(snapshot.submission_id) || (unresolved && button.dataset.removalAction !== "true");
+  });
+  syncRemovalJournalButtons();
 }
-
-    async function downloadCertificate(submissionId) {
-  const { data: submission, error } = await supabaseClient
-    .from("submissions")
-    .select("submission_id, full_name, country, room, wall, section, spot, section_number, view_number, slot_code")
-    .eq("submission_id", submissionId)
-    .single();
-
-  if (error || !submission) {
-    alert("Unable to load submission data for certificate.");
-    console.error(error);
-    return;
-  }
-
-      const { data: slot, error: slotError } = await supabaseClient
-  .from("slots")
-  .select("section_number, view_number, row_number, col_number, wall")
-  .eq("slot_code", submission.slot_code)
-  .single();
-
-if (slotError || !slot) {
-  alert("Unable to load Gallery V2 position data.");
-  console.error(slotError);
-  return;
+function submissionButton(className, label, action) {
+  const button = adminButton(className, label, action);
+  button.dataset.submissionAction = "true";
+  button.disabled = submissionsLoading || submissionActionInProgress;
+  return button;
 }
-
-const wallOffset =
-  slot.wall === "Left Wall" ? 40 :
-  slot.wall === "Right Wall" ? 80 :
-  0;
-
-const position =
-  ((slot.section_number - 1) * 600) +
-  ((slot.view_number - 1) * 120) +
-  wallOffset +
-  ((slot.row_number - 1) * 10) +
-  slot.col_number;
-
-  try {
-    const response = await fetch("/api/generate-certificate-v3-pdf", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-  name: submission.full_name,
-  room: submission.room,
-  wall: submission.wall,
-  section: submission.section_number ?? submission.section,
-  view: submission.view_number ?? "",
-  position: position,
-  id: submission.submission_id,
-  country: submission.country
-})
-    });
-
-    if (!response.ok) {
-      const text = await response.text();
-      throw new Error(text || "Certificate generation failed");
-    }
-
-    const blob = await response.blob();
-    const url = window.URL.createObjectURL(blob);
-
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `PUPPETEER-V3-${submission.submission_id}.pdf`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-
-    window.URL.revokeObjectURL(url);
-  } catch (err) {
-    console.error("Download certificate error:", err);
-    alert("Unable to generate certificate.");
+function renderSubmissionCard(item, snapshot) {
+  const card = adminNode("div", "card");
+  card.dataset.submissionId = snapshot?.submission_id || "";
+  const imageUrl = safeSubmissionImage(item.image_file_name);
+  if (imageUrl) {
+    const image = adminNode("img");
+    image.alt = "Submission image";
+    image.loading = "lazy";
+    image.src = imageUrl;
+    image.addEventListener("click", () => window.open(imageUrl, "_blank", "noopener,noreferrer"));
+    card.append(image);
+  } else {
+    const missing = adminNode("div", "note-preview", "Image unavailable.");
+    card.append(missing);
   }
-}
-
-    async function deletePhotoAndFreeSlot(submissionId, imageFileName, slotCode) {
-  const confirmDelete = confirm(
-    "WARNING: This will permanently delete the submission, remove the image from storage, and free the slot. Continue?"
+  const body = adminNode("div", "card-body");
+  const badges = adminNode("div", "badges");
+  badges.append(
+    adminBadge(getRoomBadgeClass(item.room), adminText(item.room, "Unknown room")),
+    adminBadge(getStatusBadgeClass(item.approval_status), adminText(item.approval_status, "unknown")),
+    adminBadge(getModerationBadgeClass(item.moderation_status), "AI Note: " + adminText(item.moderation_status, "safe")),
+    adminBadge(getModerationBadgeClass(item.image_moderation_status), "AI Image: " + adminText(item.image_moderation_status, "safe"))
   );
+  body.append(badges,
+    adminMeta("Name", item.full_name), adminMeta("Slot", item.slot_code),
+    adminMeta("Submission ID", item.submission_id), adminMeta("Submitted", formatDate(item.created_at)),
+    adminNote("Optional Note", item.note, "No note provided."),
+    adminNote("AI Moderation", item.moderation_reason, "No moderation notes."),
+    adminNote("AI Image Moderation", item.image_moderation_reason, "No image moderation notes.")
+  );
+  if (item.approval_status === "rejected" && snapshot?.review_rejection_reason) {
+    body.append(adminNote("Rejection reason", snapshot.review_rejection_reason, "—"));
+  }
 
-  if (!confirmDelete) return;
+  const top = adminNode("div", "card-top-actions");
+  if (imageUrl) {
+    const link = adminNode("a", "open-btn", "Open image");
+    link.href = imageUrl;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    top.append(link);
+  }
+  if (snapshot?.approval_status === "approved") {
+    top.append(
+      submissionButton("download-btn", "Download Certificate", () => downloadCertificate(snapshot)),
+      submissionButton("resend-btn", "Resend Certificate", () => {
+        if (isCurrentSubmission(snapshot) && !submissionActionInProgress &&
+            confirm("Send the approved certificate to the verified recipient?")) {
+          void resendSubmissionNotification(snapshot);
+        }
+      })
+    );
+  }
+  if (snapshot) {
+    top.append(submissionButton("open-btn", "Check Email Status", () => checkSubmissionNotification(snapshot)));
+  }
+  body.append(top);
+  const actions = adminNode("div", "actions");
+  if (snapshot) {
+    if (snapshot.approval_status !== "approved") {
+      actions.append(submissionButton("approve-btn", "Approve", () => {
+        if (isCurrentSubmission(snapshot) && !submissionActionInProgress &&
+            confirm("Approve this photo and send its confirmation email?")) {
+          void submitReview(snapshot, "approve", null);
+        }
+      }));
+    }
+    if (snapshot.approval_status !== "rejected") {
+      actions.append(submissionButton("reject-btn", "Reject", () => openRejectModal(snapshot)));
+    } else {
+      actions.append(submissionButton("reject-btn", "Resend Replacement Email", () => openRejectModal(snapshot, "resend")));
+    }
+  } else {
+    body.append(adminNode("div", "meta", "Review data unavailable. Refresh before taking action."));
+  }
+  if (snapshot) {
+    let saved = false;
+    try { saved = !!getRemovalIntent(snapshot); } catch {}
+    const button = submissionButton("delete-btn",saved ? "Resume Removal" : "Permanently Remove Photo",() => openPermanentRemoval(snapshot));
+    button.dataset.removalAction = "true";
+    actions.append(button);
+  }
+  body.append(actions);
+  card.append(body);
+  return card;
+}
 
+async function loadSubmissions(statusFilter = "pending", roomFilter = "ALL", aiFilter = "ALL") {
+  const seq = ++submissionLoadSequence;
+  submissionsLoading = true;
+  visibleSubmissionSnapshots.clear();
+  closeRejectModal();
+  closePermanentRemoval();
+  grid.replaceChildren();
+  statusBox.textContent = "Loading submissions...";
   try {
-    // 1. Delete image from Supabase Storage
-    if (imageFileName) {
-      const { error: storageError } = await supabaseClient
-        .storage
-        .from(BUCKET)
-        .remove([imageFileName]);
-
-      if (storageError) {
-        console.error("Storage delete error:", storageError);
-        alert("Image deletion failed. Check Supabase Storage policies.");
-        return;
-      }
+    const params = new URLSearchParams({action:"submissions",status:statusFilter,room:roomFilter});
+    const response = await fetch("/api/admin-login?" + params, {
+      method:"GET",credentials:"same-origin",cache:"no-store"
+    });
+    const result = await response.json();
+    if (seq !== submissionLoadSequence) return false;
+    if (!response.ok || result?.success !== true || !Array.isArray(result.submissions) ||
+        result.status !== statusFilter || result.room !== roomFilter) throw new Error("Unconfirmed submission list");
+    const data = result.submissions.filter(item => item && typeof item === "object" && !confirmedRemovedIds.has(item.submission_id));
+    const ids = new Map();
+    for (const item of data) ids.set(item.submission_id, (ids.get(item.submission_id) || 0) + 1);
+    const filteredData = aiFilter === "ALL" ? data : data.filter(item =>
+      item.moderation_status === aiFilter || item.image_moderation_status === aiFilter);
+    const fragment = document.createDocumentFragment();
+    for (const item of filteredData) {
+      const snapshot = ids.get(item.submission_id) === 1 ? makeSubmissionSnapshot(item,statusFilter,roomFilter) : null;
+      if (snapshot) visibleSubmissionSnapshots.set(snapshot.submission_id,snapshot);
+      fragment.append(renderSubmissionCard(item,snapshot));
     }
-
-    // 2. Delete submission from submissions table
-    const { error: submissionError } = await supabaseClient
-      .from("submissions")
-      .delete()
-      .eq("submission_id", submissionId);
-
-    if (submissionError) {
-      console.error("Submission delete error:", submissionError);
-      alert("Submission deletion failed.");
-      return;
+    grid.replaceChildren(fragment);
+    statusBox.textContent = filteredData.length
+      ? roomFilter === "ALL" ? filteredData.length + " " + statusFilter + " submission(s)" :
+        filteredData.length + " " + statusFilter + " submission(s) in " + roomFilter
+      : roomFilter === "ALL" ? 'No ' + statusFilter + ' submissions for AI filter "' + aiFilter + '".' :
+        'No ' + statusFilter + ' submissions for ' + roomFilter + ' with AI filter "' + aiFilter + '".';
+    return true;
+  } catch {
+    if (seq === submissionLoadSequence) {
+      visibleSubmissionSnapshots.clear();
+      grid.replaceChildren();
+      statusBox.textContent = "Error loading submissions. Refresh before taking action.";
     }
-
-    // 3. Free slot in slots table
-    if (slotCode) {
-      const { error: slotError } = await supabaseClient
-        .from("slots")
-        .update({
-          status: "available",
-          submission_id: null,
-          reserved_at: null,
-          submitted_at: null,
-          payment_confirmed: false,
-          payment_confirmed_at: null
-        })
-        .eq("slot_code", slotCode);
-
-      if (slotError) {
-        console.error("Slot update error:", slotError);
-        alert("Photo deleted, but slot was not freed.");
-        return;
-      }
+    return false;
+  } finally {
+    if (seq === submissionLoadSequence) {
+      submissionsLoading = false;
+      syncSubmissionButtons();
     }
+  }
+}
 
-    alert("Photo deleted and slot freed ✅");
-
-    await loadSubmissions(currentStatus, currentRoom, currentAi);
+function beginSubmissionAction(snapshot,allowRemoval=false) {
+  if (!isCurrentSubmission(snapshot) || submissionActionInProgress) return false;
+  if (!allowRemoval) {
+    try { if (getRemovalIntent(snapshot)) return false; }
+    catch { return false; }
+  }
+  submissionActionInProgress = true;
+  syncSubmissionButtons();
+  return true;
+}
+function endSubmissionAction() {
+  submissionActionInProgress = false;
+  syncSubmissionButtons();
+}
+async function postSubmissionAction(url, body) {
+  return fetch(url, {
+    method:"POST",credentials:"same-origin",cache:"no-store",
+    headers:{"Content-Type":"application/json"},body:JSON.stringify(body)
+  });
+}
+function notificationOutcomeText(status) {
+  if (status === "accepted") return "Email accepted by the email provider (delivery not verified).";
+  if (status === "already_accepted") return "Email was already accepted; no duplicate sent.";
+  if (status === "failed_before_send" || status === "failed" || status === "ineligible" || status === "invalid" || status === "not_attempted") {
+    return "This request did not confirm an email send. Check its status before taking action.";
+  }
+  return "Email outcome not confirmed. Check Email Status before attempting another send.";
+}
+async function submitReview(snapshot, decision, rejectionReason) {
+  if (!["approve","reject"].includes(decision) ||
+      (decision === "approve" ? rejectionReason !== null || snapshot?.approval_status === "approved" :
+        !SUBMISSION_REJECTION_REASONS.has(rejectionReason) || snapshot?.approval_status === "rejected") ||
+      !beginSubmissionAction(snapshot)) return;
+  let message = "Review not confirmed. Check the current submission before retrying.";
+  let confirmed = false;
+  try {
+    const response = await postSubmissionAction("/api/admin-login?action=review-submission", {
+      submissionId:snapshot.submission_id,expectedReviewVersion:snapshot.review_version,decision,rejectionReason
+    });
+    const result = await response.json();
+    const s = result?.submission;
+    const expected = decision === "approve" ? "approved" : "rejected";
+    if (response.ok && result?.success === true && s?.submission_id === snapshot.submission_id &&
+        s.approval_status === expected && s.review_version === snapshot.review_version+1 &&
+        s.slot_code === snapshot.slot_code) {
+      confirmed = true;
+      message = (decision === "approve" ? "Photo approved. " : "Photo rejected. ") + notificationOutcomeText(result.notificationStatus);
+    } else if (response.status === 409 || response.status === 404) {
+      message = "Submission changed, was removed, or is no longer eligible. Review the refreshed list.";
+    }
+  } catch { /* a transport error is not proof the review failed */ }
+  try {
+    const refreshed = await loadSubmissions(currentStatus,currentRoom,currentAi);
     await loadAdminStats();
-
-  } catch (err) {
-    console.error("Delete + free slot error:", err);
-    alert("Unexpected error while deleting photo.");
+    if (!refreshed) message += confirmed ? " The decision is confirmed, but the list could not be refreshed. Do not retry the decision." :
+      " The list could not be refreshed. Refresh the page before taking action.";
+  } catch {
+    message += confirmed ? " The decision is confirmed; refresh the page, do not retry." : " Refresh before taking action.";
+  } finally {
+    endSubmissionAction();
   }
+  alert(message);
 }
-
-    async function resendReplacementEmail(
-  submissionId,
-  cleanRejectionReason
-) {
-  if (!submissionId || !cleanRejectionReason) {
-    throw new Error("Missing replacement email data.");
-  }
-
-  const { data: submission, error: fetchError } =
-    await supabaseClient
-      .from("submissions")
-      .select("*")
-      .eq("submission_id", submissionId)
-      .single();
-
-  if (fetchError || !submission) {
-    console.error("Submission fetch error:", fetchError);
-    throw new Error("Unable to load submission data.");
-  }
-
-  const emailResponse = await fetch(
-    "/api/reject-email",
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        submissionId: submission.submission_id,
-        fullName: submission.full_name,
-        email: submission.email,
-        country: submission.country,
-        room: submission.room,
-        wall: submission.wall,
-        section: submission.section,
-        spot: submission.spot,
-        slotCode: submission.slot_code,
-        rejectionReason: cleanRejectionReason
-      })
-    }
-  );
-
-  const emailResult = await emailResponse
-    .json()
-    .catch(() => ({}));
-
-  if (!emailResponse.ok) {
-    throw new Error(
-      emailResult.error ||
-        "The replacement email could not be sent."
-    );
-  }
+function manualIntentKey(snapshot) {
+  return "thm-admin-email-intent-v1:" + snapshot.submission_id + ":" + snapshot.review_version + ":" + snapshot.approval_status;
 }
-
-    async function rejectSubmission(
-  submissionId,
-  cleanRejectionReason
-) {
-  if (!submissionId || !cleanRejectionReason) {
-    alert("Unable to reject this submission.");
-    return;
+function getManualIntent(snapshot) {
+  const key = manualIntentKey(snapshot);
+  const existing = localStorage.getItem(key);
+  if (existing !== null) {
+    if (!SUBMISSION_ID_PATTERN.test(existing)) throw new Error("Invalid stored request ID");
+    return {key,requestId:existing};
   }
-      
-  const { error } = await supabaseClient
-    .from("submissions")
-    .update({
-      approval_status: "rejected"
-    })
-    .eq("submission_id", submissionId);
-
-  if (error) {
-    alert("Reject error");
-    console.error(error);
-    return;
-  }
-
-  const { data: submission, error: fetchError } = await supabaseClient
-    .from("submissions")
-    .select("*")
-    .eq("submission_id", submissionId)
-    .single();
-
-  if (fetchError || !submission) {
-    console.error("Fetch error:", fetchError);
-    return;
-  }
-
+  const requestId = crypto.randomUUID();
+  localStorage.setItem(key,requestId);
+  if (localStorage.getItem(key) !== requestId) throw new Error("Request ID not persisted");
+  return {key,requestId};
+}
+function clearManualIntent(intent) {
+  // A different tab may have created a later intent. Never remove that ID.
+  try { if (localStorage.getItem(intent.key) === intent.requestId) localStorage.removeItem(intent.key); } catch {}
+}
+async function resendSubmissionNotification(snapshot, historicalReason = null) {
+  if (!snapshot || !["approved","rejected"].includes(snapshot.approval_status) ||
+      (snapshot.approval_status === "approved" && historicalReason !== null) ||
+      (snapshot.approval_status === "rejected" && snapshot.review_rejection_reason === null &&
+       !SUBMISSION_REJECTION_REASONS.has(historicalReason)) ||
+      (snapshot.approval_status === "rejected" && snapshot.review_rejection_reason !== null && historicalReason !== null) ||
+      !beginSubmissionAction(snapshot)) return;
+  let message;
+  let intent;
   try {
-  const emailResponse = await fetch(
-    "/api/reject-email",
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json"
-      },
-      body: JSON.stringify({
-        submissionId:
-          submission.submission_id,
-        fullName:
-          submission.full_name,
-        email:
-          submission.email,
-        country:
-          submission.country,
-        room:
-          submission.room,
-        wall:
-          submission.wall,
-        section:
-          submission.section,
-        spot:
-          submission.spot,
-        slotCode:
-  submission.slot_code,
-rejectionReason:
-  cleanRejectionReason
-      })
-    }
-  );
-
-  const emailResult = await emailResponse
-    .json()
-    .catch(() => ({}));
-
-  if (!emailResponse.ok) {
-    throw new Error(
-      emailResult.error ||
-        "The rejection email could not be sent."
-    );
+    intent = getManualIntent(snapshot);
+  } catch {
+    endSubmissionAction();
+    alert("Unable to safely save this email request. No email was requested.");
+    return;
   }
-} catch (err) {
-  console.error(
-    "Reject email send error:",
-    err
-  );
+  try {
+    const approved = snapshot.approval_status === "approved";
+    const body = {submissionId:snapshot.submission_id,expectedReviewVersion:snapshot.review_version,requestId:intent.requestId};
+    if (!approved && historicalReason !== null) body.historicalReason = historicalReason;
+    const response = await postSubmissionAction(approved ? "/api/send-email" : "/api/reject-email", body);
+    const result = await response.json();
+    const state = result?.notificationStatus;
+    if (response.ok && result?.success === true && ["accepted","already_accepted"].includes(state)) {
+      clearManualIntent(intent);
+      message = notificationOutcomeText(state);
+    } else if (!response.ok && result?.success === false && state === "failed") {
+      clearManualIntent(intent);
+      message = notificationOutcomeText(state);
+    } else if (!response.ok && result?.success === false && ["ineligible","invalid","not_attempted","failed_before_send"].includes(state)) {
+      // Retain the intent; an earlier response could have been lost.
+      message = notificationOutcomeText(state) + " The original request ID has been retained.";
+    } else {
+      message = notificationOutcomeText("needs_review") + " The original request ID has been retained.";
+    }
+  } catch {
+    message = notificationOutcomeText("needs_review") + " The original request ID has been retained.";
+  } finally {
+    endSubmissionAction();
+  }
+  alert(message);
 }
-  await loadSubmissions(currentStatus, currentRoom, currentAi);
-  await loadAdminStats();
+async function checkSubmissionNotification(snapshot) {
+  if (!beginSubmissionAction(snapshot)) return;
+  let message = "Email status unavailable. Do not infer that the email was not sent.";
+  try {
+    const query = new URLSearchParams({action:"submission-notification-status",submissionId:snapshot.submission_id,
+      expectedReviewVersion:String(snapshot.review_version)});
+    const response = await fetch("/api/admin-login?" + query, {
+      method:"GET",credentials:"same-origin",cache:"no-store"
+    });
+    const result = await response.json();
+    if (response.ok && result?.success === true && result.submissionId === snapshot.submission_id &&
+        result.reviewVersion === snapshot.review_version) {
+      const event = result.event;
+      if (event === null) {
+        message = "No recorded email attempt for this review version. This is not proof that historical emails were never sent.";
+      } else if (event && SUBMISSION_ID_PATTERN.test(event.event_id) &&
+          ["submitted","replacement_submitted","approved","rejected"].includes(event.kind)) {
+        const labels = {
+          accepted:"Accepted by the email provider (delivery not verified).",
+          failed:"Recorded as failed before sending or reconciled as not sent.",
+          sending:"An email attempt is in progress or its outcome is unconfirmed. Do not resend until checked.",
+          uncertain:"The email outcome is uncertain. Do not resend until reconciled."
+        };
+        if (Object.hasOwn(labels,event.state)) {
+          message = labels[event.state] + "\nEvent ID: " + event.event_id;
+        }
+      }
+    }
+  } catch {}
+  finally { endSubmissionAction(); }
+  alert(message);
 }
+async function downloadCertificate(snapshot) {
+  if (snapshot?.approval_status !== "approved" || !beginSubmissionAction(snapshot)) return;
+  let url = null, anchor = null;
+  try {
+    const response = await postSubmissionAction("/api/generate-certificate-v3-pdf", {
+      submissionId:snapshot.submission_id,expectedReviewVersion:snapshot.review_version
+    });
+    if (!response.ok || (response.headers.get("content-type") || "").split(";")[0].trim().toLowerCase() !== "application/pdf") throw new Error("Unavailable");
+    const blob = await response.blob();
+    if (blob.size < 5 || blob.size > 20*1024*1024 || await blob.slice(0,5).text() !== "%PDF-") throw new Error("Invalid PDF");
+    url = URL.createObjectURL(blob);
+    anchor = adminNode("a");
+    anchor.href = url;
+    anchor.download = "certificate-v3-" + snapshot.submission_id + ".pdf";
+    document.body.append(anchor);
+    anchor.click();
+  } catch {
+    alert("Certificate unavailable or changed. Refresh and review before retrying.");
+  } finally {
+    try { if (anchor) anchor.remove(); if (url) setTimeout(() => URL.revokeObjectURL(url),1000); }
+    finally { endSubmissionAction(); }
+  }
+}
+
+// Permanent submission removal and durable Storage reconciliation.
+const REMOVAL_REASONS = new Set(["verified_participant_request","authorized_administrative_removal"]);
+const REMOVAL_STORAGE_STATES = new Set(["not_present","pending","shared","needs_review","removed"]);
+const REMOVAL_INTENT_PREFIX = "thm-admin-removal-intent-v1:";
+const confirmedRemovedIds = new Set();
+const removalDialog = document.getElementById("permanentRemovalDialog");
+const removalReason = document.getElementById("permanentRemovalReason");
+const removalConfirm = document.getElementById("permanentRemovalConfirmText");
+const journalList = document.getElementById("removalJournalList");
+const localRemovalList = document.getElementById("localRemovalRequests");
+const journalStatus = document.getElementById("removalJournalStatus");
+const removalNotice = document.getElementById("removalNotice");
+const journalNext = document.getElementById("nextRemovalJournal");
+let pendingRemovalSnapshot = null;
+let journalSequence = 0, journalLoading = false, journalCursor = null;
+let journalRecords = new Map();
+
+function validRemovalIntent(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value) &&
+    Object.keys(value).length === 5 &&
+    typeof value.submissionId === "string" && SUBMISSION_ID_PATTERN.test(value.submissionId) &&
+    typeof value.requestId === "string" && SUBMISSION_ID_PATTERN.test(value.requestId) &&
+    Number.isInteger(value.expectedReviewVersion) && value.expectedReviewVersion >= 0 &&
+    value.expectedReviewVersion < 2147483647 && REMOVAL_REASONS.has(value.removalReason) &&
+    value.confirmPermanentRemoval === true;
+}
+function removalIntentKey(id,version) { return REMOVAL_INTENT_PREFIX + id + ":" + version; }
+function parseRemovalIntent(key,raw) {
+  const value = JSON.parse(raw);
+  if (!validRemovalIntent(value) || key !== removalIntentKey(value.submissionId,value.expectedReviewVersion)) {
+    throw new Error("Invalid saved removal request");
+  }
+  return value;
+}
+function getRemovalIntent(snapshot) {
+  const key = removalIntentKey(snapshot.submission_id,snapshot.review_version);
+  const raw = localStorage.getItem(key);
+  return raw === null ? null : parseRemovalIntent(key,raw);
+}
+function getOrSaveRemovalIntent(snapshot,reason) {
+  const existing = getRemovalIntent(snapshot);
+  if (existing) {
+    if (existing.removalReason !== reason) throw new Error("Original reason must be retained");
+    return existing;
+  }
+  const value = {submissionId:snapshot.submission_id,expectedReviewVersion:snapshot.review_version,
+    requestId:crypto.randomUUID(),removalReason:reason,confirmPermanentRemoval:true};
+  if (!validRemovalIntent(value)) throw new Error("Invalid removal intent");
+  const key = removalIntentKey(value.submissionId,value.expectedReviewVersion);
+  // Persist the exact request BEFORE any destructive call.
+  const raw = JSON.stringify(value);
+  localStorage.setItem(key,raw);
+  if (localStorage.getItem(key) !== raw) throw new Error("Removal intent not saved");
+  return value;
+}
+function clearRemovalIntent(intent) {
+  try {
+    const key = removalIntentKey(intent.submissionId,intent.expectedReviewVersion);
+    const raw = localStorage.getItem(key);
+    if (raw !== null) {
+      const current = parseRemovalIntent(key,raw);
+      if (current.requestId === intent.requestId && current.removalReason === intent.removalReason) localStorage.removeItem(key);
+    }
+  } catch { /* a saved intent is safer than losing a request */ }
+}
+function validRemovalOutcome(row) {
+  return !!row && typeof row === "object" && !Array.isArray(row) &&
+    typeof row.requestId === "string" && SUBMISSION_ID_PATTERN.test(row.requestId) &&
+    typeof row.submissionId === "string" && SUBMISSION_ID_PATTERN.test(row.submissionId) &&
+    Number.isInteger(row.reviewVersion) && row.reviewVersion >= 0 && row.reviewVersion < 2147483647 &&
+    Number.isSafeInteger(row.releasedSlots) && row.releasedSlots >= 0 &&
+    Number.isSafeInteger(row.heldSlots) && row.heldSlots >= 0 &&
+    typeof row.slotsNeedReview === "boolean" &&
+    (row.heldSlots === 0 || row.slotsNeedReview) && (!row.slotsNeedReview || row.releasedSlots === 0) &&
+    REMOVAL_STORAGE_STATES.has(row.storageStatus) && typeof row.notificationNeedsReview === "boolean";
+}
+function validJournalRecord(row) {
+  if (!validRemovalOutcome(row) || !REMOVAL_REASONS.has(row.removalReason) ||
+      typeof row.removedAt !== "string" || !Number.isFinite(Date.parse(row.removedAt)) ||
+      typeof row.cleanupAttemptStarted !== "boolean" ||
+      !Number.isSafeInteger(row.activeHeldSlots) || row.activeHeldSlots < 0 ||
+      !Number.isSafeInteger(row.resolvedHeldSlots) || row.resolvedHeldSlots < 0 || row.resolvedHeldSlots > 1 ||
+      row.activeHeldSlots + row.resolvedHeldSlots !== row.heldSlots ||
+      typeof row.expiryReconciliationEligible !== "boolean" || typeof row.verifiedExpiryRecorded !== "boolean" ||
+      (row.verifiedExpiryRecorded && row.heldSlots === 0) ||
+      (row.expiryReconciliationEligible && (row.heldSlots !== 1 || row.releasedSlots !== 0 || !row.slotsNeedReview)) ||
+      (row.resolvedHeldSlots === 1 && (!row.expiryReconciliationEligible || !row.verifiedExpiryRecorded ||
+        typeof row.reconciliationId !== "string" || !SUBMISSION_ID_PATTERN.test(row.reconciliationId))) ||
+      (row.resolvedHeldSlots === 0 && row.reconciliationId !== null)) return false;
+  const state = row.resolvedHeldSlots === 1 ? "resolved" :
+    row.expiryReconciliationEligible ? (row.verifiedExpiryRecorded ? "eligible_for_check" : "awaiting_expiry") :
+      row.slotsNeedReview ? "manual_review" : "not_applicable";
+  return row.reconciliationState === state;
+}
+function removalMatchesIntent(row,intent) {
+  return row.requestId === intent.requestId && row.submissionId === intent.submissionId &&
+    row.reviewVersion === intent.expectedReviewVersion;
+}
+function storageOutcomeText(status,attemptStarted=false) {
+  if (status === "removed") return "Original image removal confirmed by Storage and database verification. Cached or external copies are not covered.";
+  if (status === "not_present") return "No image file was recorded for cleanup.";
+  if (status === "shared") return "Shared image reference — not deleted. Manual review required.";
+  if (status === "needs_review") return "Image cleanup not confirmed. Manual reconciliation required; do not delete by path.";
+  if (status === "pending") return attemptStarted ? "Image cleanup attempt in progress or unconfirmed; check its status." :
+    "Image cleanup pending; the file may still be accessible.";
+  return "Image cleanup outcome unknown.";
+}
+function removalSummary(row) {
+  return "Contribution removed. Positions released: " + row.releasedSlots + " (at removal). Positions held: " + row.heldSlots + " (at removal)." +
+    (row.slotsNeedReview ? " Position review was flagged at removal; consult the current journal. Do not release manually." : "") +
+    (row.notificationNeedsReview ? " An earlier email attempt requires review." : "") +
+    " No refund was issued by this operation.";
+}
+function syncRemovalJournalButtons() {
+  const locked = submissionActionInProgress || journalLoading;
+  document.querySelectorAll("#removalJournal button").forEach(button => {button.disabled = locked;});
+}
+function renderLocalRemovalRequests() {
+  localRemovalList.replaceChildren();
+  try {
+    const intents = [];
+    for (let i=0;i<localStorage.length;i++) {
+      const key = localStorage.key(i);
+      if (typeof key !== "string" || !key.startsWith(REMOVAL_INTENT_PREFIX)) continue;
+      const raw = localStorage.getItem(key);
+      if (raw !== null) intents.push(parseRemovalIntent(key,raw));
+    }
+    if (!intents.length) return;
+    localRemovalList.append(adminNode("h3","","Unconfirmed removal requests saved on this browser"));
+    for (const intent of intents) {
+      const row = adminNode("div","note-preview");
+      row.append(adminMeta("Submission",intent.submissionId),adminMeta("Request",intent.requestId),
+        adminMeta("Review version",String(intent.expectedReviewVersion)),
+        adminNode("div","","Check the recorded outcome before resuming the same request."),
+        adminButton("open-btn","Check Original Request",() => void checkOriginalRemoval(intent)));
+      localRemovalList.append(row);
+    }
+  } catch {
+    localRemovalList.replaceChildren(adminNode("div","note-preview","Saved removal requests could not be read. Do not retry an uncertain removal with a new request ID."));
+  }
+  syncRemovalJournalButtons();
+}
+
+function closePermanentRemoval() {
+  pendingRemovalSnapshot = null;
+  if (removalDialog.open) removalDialog.close();
+  removalReason.value = "";
+  removalConfirm.value = "";
+}
+function openPermanentRemoval(snapshot) {
+  if (!isCurrentSubmission(snapshot) || submissionActionInProgress || confirmedRemovedIds.has(snapshot.submission_id)) return;
+  let existing;
+  try { existing = getRemovalIntent(snapshot); }
+  catch { alert("Unable to read the saved removal request. No removal was requested."); return; }
+  pendingRemovalSnapshot = snapshot;
+  document.getElementById("permanentRemovalTarget").textContent =
+    "Submission: " + snapshot.submission_id + " | Slot: " + snapshot.slot_code + " | Status: " + snapshot.approval_status;
+  document.getElementById("permanentRemovalRecovery").textContent = existing ?
+    "Resume the original request " + existing.requestId + " with its original reason. Check the journal first if the outcome is uncertain." :
+    "After database removal is confirmed, one exact-version image cleanup attempt may be made. No automatic retries.";
+  removalReason.value = existing ? existing.removalReason : "";
+  removalReason.disabled = !!existing;
+  removalConfirm.value = "";
+  if (!removalDialog.open) removalDialog.showModal();
+}
+async function requestImageCleanup(row) {
+  // A single call. No automatic retry, path, bucket or version from browser.
+  try {
+    const response = await postSubmissionAction("/api/admin-login?action=cleanup-submission-image",{
+      submissionId:row.submissionId,requestId:row.requestId
+    });
+    const data = await response.json();
+    const c = data?.cleanup;
+    if (response.ok && data?.success === true && c?.submissionId === row.submissionId &&
+        c.requestId === row.requestId && REMOVAL_STORAGE_STATES.has(c.storageStatus) &&
+        (c.outcome === c.storageStatus && c.storageStatus !== "pending" ||
+          c.outcome === "in_progress" && c.storageStatus === "pending")) {
+      return storageOutcomeText(c.storageStatus,c.outcome === "in_progress");
+    }
+  } catch {}
+  return "Image cleanup not confirmed. Check the removal journal before taking further action. No automatic retry was made.";
+}
+async function refreshAfterRemoval(message,confirmed) {
+  try {
+    const refreshed = await loadSubmissions(currentStatus,currentRoom,currentAi);
+    await loadAdminStats();
+    if (!refreshed) message += confirmed ? " Removal is confirmed, but the list could not be refreshed. Do not repeat removal." :
+      " The list could not be refreshed. Check the journal before taking action.";
+  } catch {
+    message += confirmed ? " Removal is confirmed; refresh the page, do not repeat." : " Refresh and check the journal.";
+  }
+  return message;
+}
+async function submitPermanentRemoval(snapshot,reason) {
+  if (!REMOVAL_REASONS.has(reason) || !beginSubmissionAction(snapshot,true)) return;
+  let intent;
+  let confirmed = false;
+  let message = "Removal not confirmed. The original request ID has been retained. Check the journal before retrying.";
+  try {
+    try { intent = getOrSaveRemovalIntent(snapshot,reason); }
+    catch {
+      message = "Unable to safely save the removal request. No removal was requested.";
+      return;
+    }
+    renderLocalRemovalRequests();
+    const response = await postSubmissionAction("/api/admin-login?action=delete-submission",intent);
+    const result = await response.json();
+    const row = result?.removal;
+    if (response.ok && result?.success === true && validRemovalOutcome(row) &&
+        ["removed","already_removed"].includes(row.outcome) && removalMatchesIntent(row,intent)) {
+      confirmed = true;
+      confirmedRemovedIds.add(intent.submissionId);
+      clearRemovalIntent(intent);
+      message = removalSummary(row) + "\n" + storageOutcomeText(row.storageStatus);
+      // First confirmed database removal: one cleanup attempt only. A replay
+      // or uncertain response never automatically starts another attempt.
+      if (row.outcome === "removed" && row.storageStatus === "pending") {
+        removalNotice.textContent = removalSummary(row) + " Verifying image cleanup...";
+        message = removalSummary(row) + "\n" + await requestImageCleanup(row);
+      }
+    } else if (response.status === 409 || response.status === 404) {
+      message = "Submission or removal request changed. No removal is confirmed by this response. The original request has been retained.";
+    }
+  } catch { /* transport failure may follow a committed removal */ }
+  finally {
+    try {
+      if (intent) {
+        message = await refreshAfterRemoval(message,confirmed);
+        await loadRemovalJournal({requestId:intent.requestId});
+      }
+    } catch { /* confirmed outcome must not be overwritten */ }
+    finally {
+      renderLocalRemovalRequests();
+      endSubmissionAction();
+      removalNotice.textContent = message;
+      alert(message);
+    }
+  }
+}
+
+function renderJournalRecord(row) {
+  const item = adminNode("div","note-preview");
+  item.dataset.removalRequestId = row.requestId;
+  item.append(adminMeta("Submission ID",row.submissionId),adminMeta("Request ID",row.requestId),
+    adminMeta("Removed",formatDate(row.removedAt)),adminMeta("Review version",String(row.reviewVersion)),
+    adminMeta("Reason",row.removalReason === "verified_participant_request" ? "Verified participant removal request" : "Authorized administrative removal"),
+    adminMeta("Positions released at removal",String(row.releasedSlots)),adminMeta("Positions held at removal",String(row.heldSlots)),
+    adminMeta("Active held positions",String(row.activeHeldSlots)),adminMeta("Resolved holds",String(row.resolvedHeldSlots)),
+    adminMeta("Position review",holdStateText(row)),
+    adminMeta("Email review",row.notificationNeedsReview ? "Required" : "Not flagged"),
+    adminMeta("Storage",storageOutcomeText(row.storageStatus,row.cleanupAttemptStarted)));
+  if (row.reconciliationState === "resolved") {
+    item.append(adminMeta("Reconciliation ID",row.reconciliationId));
+  }
+  if (row.reconciliationState === "eligible_for_check") {
+    let saved = false;
+    try { saved = !!getHoldIntent(row); } catch {}
+    item.append(adminButton("open-btn",saved ? "Resume Reconciliation" : "Reconcile & Release Position",
+      () => void reconcileJournalHold(row)));
+  }
+  if (row.storageStatus === "pending") {
+    item.append(adminButton("open-btn",row.cleanupAttemptStarted ? "Check Unconfirmed Cleanup" : "Complete Image Cleanup",
+      () => void cleanupJournalRecord(row)));
+  }
+  return item;
+}
+async function loadRemovalJournal({requestId=null,after=null}={}) {
+  const seq = ++journalSequence;
+  journalLoading = true;
+  journalCursor = null;
+  journalRecords = new Map();
+  journalList.replaceChildren();
+  journalNext.hidden = true;
+  journalStatus.textContent = "Loading removal journal...";
+  syncRemovalJournalButtons();
+  try {
+    const query = new URLSearchParams({action:"submission-removal-journal"});
+    if (requestId !== null) query.set("requestId",requestId);
+    if (after !== null) query.set("after",after);
+    const response = await fetch("/api/admin-login?"+query,{method:"GET",credentials:"same-origin",cache:"no-store"});
+    const result = await response.json();
+    if (seq !== journalSequence) return null;
+    if (!response.ok || result?.success !== true || result.requestId !== requestId || result.after !== after ||
+        !Array.isArray(result.removals) || result.removals.length > (requestId === null ? 50 : 1)) throw new Error("Unconfirmed journal");
+    let previous = after;
+    const ids = new Set();
+    for (const row of result.removals) {
+      if (!validJournalRecord(row) || (requestId !== null && row.requestId !== requestId) ||
+          (previous !== null && row.requestId <= previous) || ids.has(row.submissionId)) throw new Error("Invalid journal record");
+      previous = row.requestId; ids.add(row.submissionId);
+    }
+    if (!(result.nextAfter === null || (requestId === null && result.removals.length === 50 &&
+          result.nextAfter === previous && SUBMISSION_ID_PATTERN.test(result.nextAfter)))) throw new Error("Invalid cursor");
+    for (const row of result.removals) {
+      journalRecords.set(row.requestId,row);
+      journalList.append(renderJournalRecord(row));
+    }
+    journalCursor = result.nextAfter;
+    journalNext.hidden = journalCursor === null;
+    journalStatus.textContent = result.removals.length ? result.removals.length + " recorded removal(s)" :
+      requestId !== null ? "No recorded removal for this request. This does not prove that an outstanding request failed." : "No recorded removals on this page.";
+    return result.removals;
+  } catch {
+    if (seq === journalSequence) {
+      journalRecords.clear();
+      journalList.replaceChildren();
+      journalStatus.textContent = "Removal journal unavailable. Do not infer completion.";
+    }
+    return null;
+  } finally {
+    if (seq === journalSequence) {
+      journalLoading = false;
+      syncRemovalJournalButtons();
+    }
+  }
+}
+async function checkOriginalRemoval(intent) {
+  if (submissionActionInProgress || journalLoading || !validRemovalIntent(intent)) return;
+  submissionActionInProgress = true;
+  syncSubmissionButtons();
+  try {
+    const rows = await loadRemovalJournal({requestId:intent.requestId});
+    if (rows?.length === 1 && removalMatchesIntent(rows[0],intent) && rows[0].removalReason === intent.removalReason) {
+      clearRemovalIntent(intent);
+      confirmedRemovedIds.add(intent.submissionId);
+      removalNotice.textContent = await refreshAfterRemoval(removalSummary(rows[0]) + " " +
+        storageOutcomeText(rows[0].storageStatus,rows[0].cleanupAttemptStarted),true);
+    } else {
+      removalNotice.textContent = "Original removal is not confirmed by the journal. Keep the saved request; never assume that it failed.";
+    }
+  } finally {
+    renderLocalRemovalRequests();
+    endSubmissionAction();
+  }
+}
+async function cleanupJournalRecord(row) {
+  if (submissionActionInProgress || journalLoading || journalRecords.get(row.requestId) !== row ||
+      row.storageStatus !== "pending") return;
+  if (!confirm(row.cleanupAttemptStarted ?
+    "Check the recorded cleanup attempt? An unresolved attempt will not be automatically repeated." :
+    "Complete cleanup of the exact recorded image version? This cannot be undone.")) return;
+  submissionActionInProgress = true;
+  syncSubmissionButtons();
+  let message;
+  try {
+    message = await requestImageCleanup(row);
+    await loadRemovalJournal({requestId:row.requestId});
+  } finally {
+    endSubmissionAction();
+  }
+  removalNotice.textContent = message;
+  alert(message);
+}
+
+// Explicit, independently durable position reconciliation. Original
+// contribution removal, file cleanup and any financial review stay separate.
+const HOLD_INTENT_PREFIX = "thm-admin-hold-resolution-intent-v1:";
+const HOLD_BLOCKED_REASONS = Object.freeze({
+  manual_review_required:"This hold does not qualify for the narrow automatic verification. Individual review is required.",
+  hold_missing:"The original hold could not be verified.",
+  slot_identity_changed:"The position or original reservation no longer matches.",
+  awaiting_verified_expiry:"The exact verified unpaid expiry has not been recorded.",
+  checkout_identity_changed:"The checkout no longer matches its recorded expiry.",
+  other_checkout_history:"Other checkout history requires individual review.",
+  payment_history_exists:"Payment evidence exists. Keep the position held for financial review.",
+  submission_reference_exists:"A submission still references the position."
+});
+const localHoldList = document.getElementById("localHoldRequests");
+function validHoldIntent(value) {
+  return !!value && typeof value === "object" && !Array.isArray(value) &&
+    Object.keys(value).length === 4 && typeof value.submissionId === "string" &&
+    SUBMISSION_ID_PATTERN.test(value.submissionId) && typeof value.requestId === "string" &&
+    SUBMISSION_ID_PATTERN.test(value.requestId) && typeof value.reconciliationId === "string" &&
+    SUBMISSION_ID_PATTERN.test(value.reconciliationId) && value.confirmRelease === true;
+}
+function holdIntentKey(requestId) { return HOLD_INTENT_PREFIX+requestId; }
+function parseHoldIntent(key,raw) {
+  const value = JSON.parse(raw);
+  if (!validHoldIntent(value) || key !== holdIntentKey(value.requestId)) throw new Error("Invalid saved reconciliation request");
+  return value;
+}
+function getHoldIntent(row) {
+  const key = holdIntentKey(row.requestId);
+  const raw = localStorage.getItem(key);
+  if (raw === null) return null;
+  const value = parseHoldIntent(key,raw);
+  if (value.submissionId !== row.submissionId) throw new Error("Reconciliation identity mismatch");
+  return value;
+}
+function getOrSaveHoldIntent(row) {
+  const existing = getHoldIntent(row);
+  if (existing) return existing;
+  const intent = {submissionId:row.submissionId,requestId:row.requestId,reconciliationId:crypto.randomUUID(),confirmRelease:true};
+  if (!validHoldIntent(intent)) throw new Error("Invalid reconciliation ID");
+  const key = holdIntentKey(intent.requestId), raw = JSON.stringify(intent);
+  localStorage.setItem(key,raw);
+  if (localStorage.getItem(key) !== raw) throw new Error("Reconciliation ID not saved");
+  return intent;
+}
+function clearHoldIntent(intent) {
+  try {
+    const key = holdIntentKey(intent.requestId), raw = localStorage.getItem(key);
+    if (raw !== null) {
+      const current = parseHoldIntent(key,raw);
+      if (current.submissionId === intent.submissionId && current.reconciliationId === intent.reconciliationId) localStorage.removeItem(key);
+    }
+  } catch { /* retain rather than lose an unconfirmed request */ }
+}
+function renderLocalHoldRequests() {
+  localHoldList.replaceChildren();
+  try {
+    const intents = [];
+    for (let i=0;i<localStorage.length;i++) {
+      const key = localStorage.key(i);
+      if (typeof key !== "string" || !key.startsWith(HOLD_INTENT_PREFIX)) continue;
+      const raw = localStorage.getItem(key);
+      if (raw !== null) intents.push(parseHoldIntent(key,raw));
+    }
+    if (intents.length) {
+      localHoldList.append(adminNode("h3","","Unconfirmed position-release requests saved on this browser"));
+      for (const intent of intents) {
+        const item = adminNode("div","note-preview");
+        item.append(adminMeta("Submission",intent.submissionId),
+          adminMeta("Original removal request",intent.requestId),adminMeta("Reconciliation request",intent.reconciliationId),
+          adminNode("div","","Check the recorded outcome before resuming the same request."),
+          adminButton("open-btn","Check Original Release Request",() => void checkOriginalHoldRelease(intent)));
+        localHoldList.append(item);
+      }
+    }
+  } catch {
+    localHoldList.replaceChildren(adminNode("div","note-preview","Saved release requests could not be read. Do not retry an uncertain release with a new ID."));
+  }
+  syncRemovalJournalButtons();
+}
+function holdStateText(row) {
+  switch (row.reconciliationState) {
+    case "resolved": return "Resolved — the original held position was released. The original removal history is preserved.";
+    case "eligible_for_check": return "Verified expiry recorded. A new locked eligibility check is required before release; any payment or competing checkout will block the operation.";
+    case "awaiting_expiry": return "Awaiting the exact verified unpaid checkout expiry. The position remains unavailable.";
+    case "manual_review": return "Individual review required. Do not force-release or edit the held position.";
+    default: return "Not flagged.";
+  }
+}
+function holdResponseMatches(result,intent) {
+  return result && result.requestId === intent.requestId && result.submissionId === intent.submissionId &&
+    result.reconciliationId === intent.reconciliationId;
+}
+function recordedHoldResolution(rows,intent) {
+  if (!Array.isArray(rows) || rows.length !== 1) return null;
+  const row = rows[0];
+  if (!validJournalRecord(row) || row.requestId !== intent.requestId || row.submissionId !== intent.submissionId ||
+      row.reconciliationState !== "resolved" || row.resolvedHeldSlots !== 1 || row.activeHeldSlots !== 0) return null;
+  return row.reconciliationId === intent.reconciliationId ?
+    "Position release confirmed in the journal for the original reconciliation request. No refund was issued." :
+    "The journal confirms this original hold was resolved by a different reconciliation request. Do not repeat the release.";
+}
+async function checkOriginalHoldRelease(intent) {
+  if (submissionActionInProgress || journalLoading || !validHoldIntent(intent)) return;
+  submissionActionInProgress = true;
+  syncSubmissionButtons();
+  try {
+    const rows = await loadRemovalJournal({requestId:intent.requestId});
+    const message = recordedHoldResolution(rows,intent);
+    if (message) {
+      clearHoldIntent(intent);
+      removalNotice.textContent = message;
+    } else {
+      removalNotice.textContent = "The original release is not confirmed by the journal. Keep the saved reconciliation ID; do not assume the release failed.";
+    }
+  } finally {
+    renderLocalHoldRequests();
+    endSubmissionAction();
+  }
+}
+async function reconcileJournalHold(row) {
+  if (submissionActionInProgress || journalLoading || journalRecords.get(row.requestId) !== row ||
+      !validJournalRecord(row) || row.reconciliationState !== "eligible_for_check") return;
+  if (!confirm("Verify and release the exact original unpaid position only if every backend check passes? The operation cannot release a paid or ambiguous hold, and does not issue a refund.")) return;
+  submissionActionInProgress = true;
+  syncSubmissionButtons();
+  let intent, confirmed = false, definitivelyBlocked = false;
+  let message = "Position release not confirmed. Retain the original reconciliation ID and check the journal.";
+  try {
+    try { intent = getOrSaveHoldIntent(row); }
+    catch {
+      message = "Unable to save the original reconciliation request. No release was requested.";
+      return;
+    }
+    renderLocalHoldRequests();
+    const response = await postSubmissionAction("/api/admin-login?action=reconcile-withdrawn-slot",intent);
+    const result = await response.json(), r = result?.reconciliation;
+    if (response.ok && result?.success === true && holdResponseMatches(r,intent) &&
+        ["released","already_released"].includes(r.outcome) && r.resolvedHeldSlots === 1) {
+      confirmed = true;
+      clearHoldIntent(intent);
+      message = r.outcome === "released" ?
+        "Position release confirmed. The original hold was released; the position may now be reserved again. No refund was issued." :
+        "The original position release was already confirmed; no second release was performed.";
+    } else if (response.status === 409 && result?.success === false && holdResponseMatches(r,intent) &&
+        r.outcome === "blocked" && Object.hasOwn(HOLD_BLOCKED_REASONS,r.reason)) {
+      definitivelyBlocked = true;
+      clearHoldIntent(intent);
+      message = "Position not released. " + HOLD_BLOCKED_REASONS[r.reason];
+    }
+  } catch { /* a lost response may follow a committed operation */ }
+  finally {
+    try {
+      if (intent) {
+        const rows = await loadRemovalJournal({requestId:intent.requestId});
+        const recorded = recordedHoldResolution(rows,intent);
+        if (recorded) {
+          clearHoldIntent(intent);
+          if (!confirmed) message = recorded;
+        } else if (confirmed) {
+          message += " The journal could not be refreshed or did not confirm the same resolution; do not repeat the release.";
+        } else if (!confirmed && !definitivelyBlocked) {
+          message += " No automatic retry was made.";
+        }
+      }
+    } catch { /* preserve confirmed outcomes */ }
+    finally {
+      renderLocalHoldRequests();
+      endSubmissionAction();
+      removalNotice.textContent = message;
+      alert(message);
+    }
+  }
+}
+
+document.getElementById("cancelPermanentRemoval").addEventListener("click",closePermanentRemoval);
+removalDialog.addEventListener("cancel",closePermanentRemoval);
+document.getElementById("confirmPermanentRemoval").addEventListener("click",() => {
+  const snapshot = pendingRemovalSnapshot;
+  const reason = removalReason.value;
+  if (!isCurrentSubmission(snapshot) || submissionActionInProgress) {closePermanentRemoval();return;}
+  if (!REMOVAL_REASONS.has(reason) || removalConfirm.value !== "REMOVE") {
+    alert("Select an authorized reason and type REMOVE to confirm.");return;
+  }
+  closePermanentRemoval();
+  void submitPermanentRemoval(snapshot,reason);
+});
+document.getElementById("refreshRemovalJournal").addEventListener("click",() => {
+  if (!submissionActionInProgress && !journalLoading) void loadRemovalJournal();
+});
+journalNext.addEventListener("click",() => {
+  if (!submissionActionInProgress && !journalLoading && journalCursor !== null) void loadRemovalJournal({after:journalCursor});
+});
+document.getElementById("lookupRemovalBtn").addEventListener("click",() => {
+  if (submissionActionInProgress || journalLoading) return;
+  const requestId = document.getElementById("removalLookupId").value.trim();
+  if (!SUBMISSION_ID_PATTERN.test(requestId)) {alert("Enter a valid request ID.");return;}
+  void loadRemovalJournal({requestId});
+});
+window.addEventListener("storage",event => {
+  if (event.key === null || event.key?.startsWith(REMOVAL_INTENT_PREFIX)) {
+    closePermanentRemoval();
+    renderLocalRemovalRequests();
+    syncSubmissionButtons();
+  }
+  if (event.key === null || event.key?.startsWith(HOLD_INTENT_PREFIX)) {
+    renderLocalHoldRequests();
+  }
+});
+renderLocalRemovalRequests();
+renderLocalHoldRequests();
 
     document.getElementById("logoutBtn").addEventListener("click", () => {
       sessionStorage.removeItem("thm_admin_authenticated");
@@ -3273,14 +3578,6 @@ statusFilterButtons.forEach(button => {
   });
 });
 
-    window.approveSubmission = approveSubmission;
-window.rejectSubmission = rejectSubmission;
-  window.openRejectModal = openRejectModal;
-    window.openResendReplacementModal =
-  openResendReplacementModal;
-window.downloadCertificate = downloadCertificate;
-window.deletePhotoAndFreeSlot = deletePhotoAndFreeSlot;
-window.resendCertificate = resendCertificate;
     window.editProjectNews = editProjectNews;
 window.deleteProjectNews = deleteProjectNews;
     window.moderatePhotoComment = moderatePhotoComment;

@@ -1,5 +1,7 @@
 import crypto from "crypto";
 import { createClient } from "@supabase/supabase-js";
+import { sendSubmissionNotification } from "../lib/submission-notifications.js";
+import { validCertificateAdminSession, certificateAdminRequestError } from "../lib/certificate-admin-auth.js";
 
 function createAdminToken() {
   const secret = process.env.ADMIN_SESSION_SECRET;
@@ -104,6 +106,523 @@ function getSupabaseAdmin() {
 export default async function handler(req, res) {
   try {
     
+    // ---------------------------------------------------------
+    // POST ?action=review-submission
+    // Atomic administrative decision; notification is a separate step.
+    // Preview deployments may share LIVE Supabase, so writes fail closed.
+    // ---------------------------------------------------------
+    if (req.query?.action === "review-submission") {
+      res.setHeader("Cache-Control", "no-store");
+
+      if (req.method !== "POST") {
+        res.setHeader("Allow", "POST");
+        return res.status(405).json({ success: false, error: "Method not allowed" });
+      }
+
+      if (process.env.VERCEL_ENV !== "production") {
+        return res.status(503).json({
+          success: false, error: "Submission review unavailable in this environment",
+        });
+      }
+
+      const token = getAdminTokenFromRequest(req);
+      if (!token || !/^\d{13}\.[0-9a-f]{64}$/.test(token) || !verifyAdminToken(token)) {
+        return res.status(401).json({ success: false, error: "Unauthorized" });
+      }
+
+      const host = req.headers.host;
+      const origin = req.headers.origin;
+      if (!["www.thehumanmosaic.art", "thehumanmosaic.art"].includes(host)
+          || origin !== `https://${host}`) {
+        return res.status(403).json({ success: false, error: "Invalid origin" });
+      }
+
+      const contentType = String(req.headers["content-type"] || "")
+        .split(";")[0].trim().toLowerCase();
+      if (contentType !== "application/json") {
+        return res.status(415).json({ success: false, error: "Unsupported content type" });
+      }
+
+      const body = req.body;
+      const permittedKeys = new Set([
+        "submissionId", "expectedReviewVersion", "decision", "rejectionReason",
+      ]);
+      if (!body || typeof body !== "object" || Array.isArray(body)
+          || Object.keys(body).some(key => !permittedKeys.has(key))) {
+        return res.status(400).json({ success: false, error: "Invalid review request" });
+      }
+
+      const { submissionId, expectedReviewVersion, decision } = body;
+      const rejectionReason = body.rejectionReason === undefined ? null : body.rejectionReason;
+      const rejectionReasons = new Set([
+        "The image does not comply with The Human Mosaic Community Guidelines.",
+        "The image does not match the selected room or theme.",
+        "The image quality is too low, blurry, or unsuitable for display.",
+        "The image contains content that cannot be accepted for publication.",
+      ]);
+
+      if (typeof submissionId !== "string"
+          || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(submissionId)
+          || !Number.isInteger(expectedReviewVersion)
+          || expectedReviewVersion < 0 || expectedReviewVersion >= 2147483647
+          || !["approve", "reject"].includes(decision)
+          || (decision === "approve" && rejectionReason !== null)
+          || (decision === "reject" && !rejectionReasons.has(rejectionReason))) {
+        return res.status(400).json({ success: false, error: "Invalid review data" });
+      }
+
+      let supabase;
+      let result;
+      let error;
+      try {
+        supabase = getSupabaseAdmin();
+        const rpcResult = await supabase.rpc("admin_review_app_submission", {
+          p_submission_id: submissionId,
+          p_expected_review_version: expectedReviewVersion,
+          p_decision: decision,
+          p_rejection_reason: rejectionReason,
+        });
+        result = rpcResult?.data;
+        error = rpcResult?.error;
+      } catch {
+        error = true;
+      }
+
+      if (error || !result || typeof result !== "object" || Array.isArray(result)) {
+        console.error("Submission review result not confirmed");
+        return res.status(500).json({
+          success: false, error: "Review not confirmed. Refresh before retrying.",
+        });
+      }
+
+      if (result.outcome === "not_found") {
+        return res.status(404).json({ success: false, error: "Submission not found" });
+      }
+      if (result.outcome === "conflict") {
+        return res.status(409).json({
+          success: false, error: "Submission changed or its position is not eligible. Refresh and review.",
+        });
+      }
+      if (result.outcome === "invalid") {
+        return res.status(400).json({ success: false, error: "Invalid review data" });
+      }
+
+      const expectedStatus = decision === "approve" ? "approved" : "rejected";
+      const validApprovalDate = typeof result.approved_at === "string"
+        && Number.isFinite(Date.parse(result.approved_at));
+      if (result.outcome !== "updated"
+          || result.submission_id !== submissionId
+          || result.approval_status !== expectedStatus
+          || result.review_version !== expectedReviewVersion + 1
+          || typeof result.slot_code !== "string" || !result.slot_code
+          || (decision === "approve" ? !validApprovalDate
+            : !(result.approved_at === null || validApprovalDate))) {
+        console.error("Submission review returned an unexpected result");
+        return res.status(500).json({
+          success: false, error: "Review not confirmed. Refresh before retrying.",
+        });
+      }
+
+      // Review already committed. Notification failure cannot undo the decision.
+      let notificationStatus = "needs_review";
+      try {
+        const notification = await sendSubmissionNotification({
+          supabase, submissionId, expectedReviewVersion: result.review_version,
+          kind: expectedStatus,
+        });
+        notificationStatus = notification.status;
+      } catch {
+        // The committed decision remains confirmed.
+      }
+      return res.status(200).json({
+        success: true,
+        submission: {
+          submission_id: result.submission_id,
+          approval_status: result.approval_status,
+          review_version: result.review_version,
+          approved_at: result.approved_at,
+          slot_code: result.slot_code,
+        },
+        notificationStatus,
+      });
+    }
+
+    // POST ?action=delete-submission
+    // Database removal and position disposition are committed atomically.
+    // Storage cleanup is a separate, durable, explicitly reported obligation.
+    if (req.query?.action === "delete-submission") {
+      res.setHeader("Cache-Control", "private, no-store");
+      const denied = certificateAdminRequestError(req);
+      if (denied) {
+        if (denied.status === 405) res.setHeader("Allow", "POST");
+        return res.status(denied.status).json({success:false,error:denied.error});
+      }
+      const body = req.body;
+      const keys = ["submissionId","expectedReviewVersion","requestId","removalReason","confirmPermanentRemoval"];
+      const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+      if (!body || typeof body !== "object" || Array.isArray(body) ||
+          Object.keys(body).length !== keys.length || Object.keys(body).some(k => !keys.includes(k)) ||
+          typeof body.submissionId !== "string" || !uuid.test(body.submissionId) ||
+          typeof body.requestId !== "string" || !uuid.test(body.requestId) ||
+          !Number.isInteger(body.expectedReviewVersion) || body.expectedReviewVersion < 0 ||
+          body.expectedReviewVersion >= 2147483647 ||
+          !["verified_participant_request","authorized_administrative_removal"].includes(body.removalReason) ||
+          body.confirmPermanentRemoval !== true) {
+        return res.status(400).json({success:false,error:"Invalid permanent removal request"});
+      }
+      try {
+        const supabase = getSupabaseAdmin();
+        const response = await supabase.rpc("admin_delete_app_submission", {
+          p_submission_id:body.submissionId,
+          p_expected_review_version:body.expectedReviewVersion,
+          p_request_id:body.requestId,
+          p_removal_reason:body.removalReason,
+          p_confirm_permanent_removal:true
+        });
+        if (response?.error || !response?.data || typeof response.data !== "object" || Array.isArray(response.data)) {
+          throw new Error("Removal not confirmed");
+        }
+        const result = response.data;
+        if (result.outcome === "not_found") return res.status(404).json({success:false,error:"Submission not found. Check the original request."});
+        if (result.outcome === "conflict") return res.status(409).json({success:false,error:"Submission or removal request changed. Refresh and verify."});
+        if (result.outcome === "invalid") return res.status(400).json({success:false,error:"Invalid permanent removal request"});
+        if (!["removed","already_removed"].includes(result.outcome) ||
+            result.submission_id !== body.submissionId || result.request_id !== body.requestId ||
+            result.review_version !== body.expectedReviewVersion ||
+            !Number.isSafeInteger(result.released_slots) || result.released_slots < 0 ||
+            !Number.isSafeInteger(result.held_slots) || result.held_slots < 0 ||
+            typeof result.slots_need_review !== "boolean" ||
+            (result.held_slots > 0 && !result.slots_need_review) ||
+            (result.slots_need_review && result.released_slots !== 0) ||
+            !["not_present","pending","shared","needs_review","removed"].includes(result.storage_status) ||
+            typeof result.notification_needs_review !== "boolean") {
+          throw new Error("Removal response not confirmed");
+        }
+        return res.status(200).json({success:true,removal:{
+          outcome:result.outcome,submissionId:result.submission_id,requestId:result.request_id,
+          reviewVersion:result.review_version,releasedSlots:result.released_slots,heldSlots:result.held_slots,
+          slotsNeedReview:result.slots_need_review,storageStatus:result.storage_status,
+          notificationNeedsReview:result.notification_needs_review
+        }});
+      } catch {
+        // Never repeat automatically: commit may have succeeded before
+        // response loss. The same request UUID is safe to check again.
+        return res.status(503).json({success:false,error:"Removal not confirmed. Retain the original request ID and verify before retrying."});
+      }
+    }
+
+    // POST ?action=cleanup-submission-image
+    // Separate durable operation: never accept a file path, bucket or version
+    // from a browser. Never fall back to a path-only delete.
+    if (req.query?.action === "cleanup-submission-image") {
+      res.setHeader("Cache-Control", "private, no-store");
+      const denied = certificateAdminRequestError(req);
+      if (denied) {
+        if (denied.status === 405) res.setHeader("Allow", "POST");
+        return res.status(denied.status).json({success:false,error:denied.error});
+      }
+      const body = req.body;
+      const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+      const keys = ["submissionId","requestId"];
+      if (!body || typeof body !== "object" || Array.isArray(body) ||
+          Object.keys(body).length !== keys.length || Object.keys(body).some(k => !keys.includes(k)) ||
+          typeof body.submissionId !== "string" || !uuid.test(body.submissionId) ||
+          typeof body.requestId !== "string" || !uuid.test(body.requestId)) {
+        return res.status(400).json({success:false,error:"Invalid image cleanup request"});
+      }
+      const identity = result => result && typeof result === "object" && !Array.isArray(result) &&
+          result.request_id === body.requestId && result.submission_id === body.submissionId;
+      const reply = (state, outcome=state) => res.status(200).json({success:true,cleanup:{
+        requestId:body.requestId,submissionId:body.submissionId,storageStatus:state,outcome
+      }});
+      try {
+        const supabase = getSupabaseAdmin();
+        const attemptId = crypto.randomUUID();
+        const args = {p_submission_id:body.submissionId,p_request_id:body.requestId,p_attempt_id:attemptId};
+        const claim = await supabase.rpc("claim_removed_image_cleanup",args);
+        if (claim?.error || !claim?.data) throw new Error("Claim unconfirmed");
+        const result = claim.data;
+        if (result.outcome === "not_found") return res.status(404).json({success:false,error:"Removal request not found"});
+        if (result.outcome === "conflict") return res.status(409).json({success:false,error:"Removal request identity mismatch"});
+        if (result.outcome === "invalid") return res.status(400).json({success:false,error:"Invalid image cleanup request"});
+        if (!identity(result)) throw new Error("Cleanup identity not confirmed");
+        if (["not_present","shared","needs_review","removed"].includes(result.outcome) &&
+            result.storage_status === result.outcome) return reply(result.storage_status);
+        if (result.outcome === "in_progress" && result.storage_status === "pending") return reply("pending","in_progress");
+        if (result.outcome !== "claimed" || result.storage_status !== "pending" || result.attempt_id !== attemptId ||
+            typeof result.object_id !== "string" || !uuid.test(result.object_id) ||
+            typeof result.object_version !== "string" || !/^[A-Za-z0-9._-]{1,200}$/.test(result.object_version) ||
+            typeof result.image_file_name !== "string" || result.image_file_name.length > 500 ||
+            !/^[A-Za-z0-9_-][A-Za-z0-9._-]*(\/[A-Za-z0-9_-][A-Za-z0-9._-]*)*$/.test(result.image_file_name) ||
+            result.image_file_name.includes("..")) throw new Error("Claimed object identity not confirmed");
+        // Requires supabase-js >= 2.116.0 (version-specific deletion support).
+        // If a file changed after claim, deletion can only target the saved
+        // version. Never retry by path and never accept metadata absence alone.
+        let providerConfirmed = false;
+        try {
+          const deleted = await supabase.storage.from("images").remove([
+            {path:result.image_file_name,versionId:result.object_version}
+          ]);
+          const item = Array.isArray(deleted?.data) && deleted.data.length === 1 ? deleted.data[0] : null;
+          providerConfirmed = !deleted?.error && !!item &&
+            item.id === result.object_id && item.name === result.image_file_name &&
+            (!Object.hasOwn(item,"version") || item.version === result.object_version) &&
+            (!Object.hasOwn(item,"versionId") || item.versionId === result.object_version);
+        } catch { /* Unknown provider outcome; never repeat automatically. */ }
+        const finished = await supabase.rpc("finish_removed_image_cleanup",{
+          ...args,p_provider_confirmed:providerConfirmed
+        });
+        if (finished?.error || !identity(finished?.data) ||
+            !["removed","needs_review"].includes(finished.data.storage_status) ||
+            finished.data.outcome !== finished.data.storage_status ||
+            (finished.data.storage_status === "removed" && !providerConfirmed)) {
+          throw new Error("Cleanup finalization not confirmed");
+        }
+        return reply(finished.data.storage_status);
+      } catch {
+        return res.status(503).json({success:false,error:"Image cleanup not confirmed. Retain the original removal request ID and check its status."});
+      }
+    }
+
+    // POST ?action=reconcile-withdrawn-slot
+    // Act only on the exact original removal request. The service-only RPC
+    // derives the held position and revalidates the signed expiry, identity
+    // and absence of competing checkout/payment history under row locks.
+    if (req.query?.action === "reconcile-withdrawn-slot") {
+      res.setHeader("Cache-Control", "private, no-store");
+      const denied = certificateAdminRequestError(req);
+      if (denied) {
+        if (denied.status === 405) res.setHeader("Allow","POST");
+        return res.status(denied.status).json({success:false,error:denied.error});
+      }
+      const body = req.body;
+      const uuid = value => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
+      const keys = ["submissionId","requestId","reconciliationId","confirmRelease"];
+      if (Object.keys(req.query).some(k => k !== "action") ||
+          !body || typeof body !== "object" || Array.isArray(body) ||
+          Object.keys(body).length !== keys.length || Object.keys(body).some(k => !keys.includes(k)) ||
+          !uuid(body.submissionId) || !uuid(body.requestId) || !uuid(body.reconciliationId) ||
+          body.confirmRelease !== true) {
+        return res.status(400).json({success:false,error:"Invalid position reconciliation request"});
+      }
+      const identity = {submissionId:body.submissionId,requestId:body.requestId,reconciliationId:body.reconciliationId};
+      try {
+        const db = getSupabaseAdmin();
+        const response = await db.rpc("reconcile_expired_withdrawn_slot",{
+          p_submission_id:body.submissionId,p_request_id:body.requestId,
+          p_reconciliation_id:body.reconciliationId,p_confirm_release:true
+        });
+        if (response?.error || !response?.data || typeof response.data !== "object" || Array.isArray(response.data)) throw new Error("Unconfirmed reconciliation");
+        const r = response.data;
+        if (r.outcome === "not_found") return res.status(404).json({success:false,error:"Removal request not found"});
+        if (r.outcome === "conflict") return res.status(409).json({success:false,error:"Reconciliation request conflict. Check the original journal."});
+        if (r.outcome === "invalid") return res.status(400).json({success:false,error:"Invalid reconciliation request"});
+        const blockedReasons = ["manual_review_required","hold_missing","slot_identity_changed","awaiting_verified_expiry",
+          "checkout_identity_changed","other_checkout_history","payment_history_exists","submission_reference_exists"];
+        if (r.outcome === "blocked" && blockedReasons.includes(r.reason)) {
+          return res.status(409).json({success:false,reconciliation:{...identity,outcome:"blocked",reason:r.reason}});
+        }
+        if (!["released","already_released"].includes(r.outcome) ||
+            r.submission_id !== body.submissionId || r.request_id !== body.requestId ||
+            r.reconciliation_id !== body.reconciliationId || r.resolved_held_slots !== 1) {
+          throw new Error("Unconfirmed release");
+        }
+        return res.status(200).json({success:true,reconciliation:{...identity,outcome:r.outcome,resolvedHeldSlots:1}});
+      } catch {
+        return res.status(503).json({success:false,error:"Position release not confirmed. Retain the original reconciliation ID and check the journal."});
+      }
+    }
+
+    // GET ?action=submission-removal-journal
+    // Private read-only projection of the durable removal ledger. No file
+    // paths, storage object IDs, reservation history or participant details.
+    if (req.query?.action === "submission-removal-journal") {
+      res.setHeader("Cache-Control", "private, no-store");
+      if (req.method !== "GET") {
+        res.setHeader("Allow", "GET");
+        return res.status(405).json({success:false,error:"Method not allowed"});
+      }
+      if (process.env.VERCEL_ENV !== "production") {
+        return res.status(503).json({success:false,error:"Removal journal unavailable in this environment"});
+      }
+      if (!validCertificateAdminSession(req)) return res.status(401).json({success:false,error:"Unauthorized"});
+      const host = req.headers?.host;
+      if (!["www.thehumanmosaic.art","thehumanmosaic.art"].includes(host) ||
+          (req.headers?.origin !== undefined && req.headers.origin !== "https://" + host)) {
+        return res.status(403).json({success:false,error:"Invalid origin"});
+      }
+      const uuid = value => typeof value === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value);
+      const {requestId,after} = req.query;
+      if (Object.keys(req.query).some(k => !["action","requestId","after"].includes(k)) ||
+          (requestId !== undefined && !uuid(requestId)) ||
+          (after !== undefined && !uuid(after)) ||
+          (requestId !== undefined && after !== undefined)) {
+        return res.status(400).json({success:false,error:"Invalid removal journal query"});
+      }
+      try {
+        const db = getSupabaseAdmin();
+        const fields = "request_id,submission_id,review_version,removal_reason,removed_at,released_slots,held_slots,slots_need_review,storage_status,storage_cleanup_started_at,notification_needs_review,expiry_reconciliation_eligible,submission_deletion_slot_events(request_id,slot_id,disposition,verified_expiry_at,resolution_request_id,resolved_at)";
+        let query = db.from("submission_deletion_events").select(fields);
+        const pageSize = 50;
+        if (requestId !== undefined) query = query.eq("request_id",requestId).limit(2);
+        else {
+          query = query.order("request_id",{ascending:true});
+          if (after !== undefined) query = query.gt("request_id",after);
+          query = query.limit(pageSize+1);
+        }
+        const {data,error} = await query;
+        if (error || !Array.isArray(data) || data.length > (requestId !== undefined ? 1 : pageSize+1)) throw new Error("Unconfirmed journal");
+        const checked = [];
+        const seen = new Set();
+        let previous = after;
+        for (const row of data) {
+          if (!row || !uuid(row.request_id) || !uuid(row.submission_id) ||
+              (requestId !== undefined && row.request_id !== requestId) ||
+              seen.has(row.submission_id) || (previous !== undefined && row.request_id <= previous) ||
+              !Number.isInteger(row.review_version) || row.review_version < 0 || row.review_version >= 2147483647 ||
+              !["verified_participant_request","authorized_administrative_removal"].includes(row.removal_reason) ||
+              typeof row.removed_at !== "string" || !Number.isFinite(Date.parse(row.removed_at)) ||
+              !Number.isSafeInteger(row.released_slots) || row.released_slots < 0 ||
+              !Number.isSafeInteger(row.held_slots) || row.held_slots < 0 ||
+              typeof row.slots_need_review !== "boolean" ||
+              (row.held_slots > 0 && !row.slots_need_review) ||
+              (row.slots_need_review && row.released_slots !== 0) ||
+              !["not_present","pending","shared","needs_review","removed"].includes(row.storage_status) ||
+              !(row.storage_cleanup_started_at === null ||
+                (typeof row.storage_cleanup_started_at === "string" && Number.isFinite(Date.parse(row.storage_cleanup_started_at)))) ||
+              typeof row.notification_needs_review !== "boolean") throw new Error("Invalid journal record");
+          // One embedded FK read gives the original and current hold states
+          // from a single database statement/snapshot. No child slot IDs
+          // or original checkout/payment identifiers leave the server.
+          const children = row.submission_deletion_slot_events;
+          const timestampOrNull = v => v === null || (typeof v === "string" && Number.isFinite(Date.parse(v)));
+          if (typeof row.expiry_reconciliation_eligible !== "boolean" ||
+              !Number.isSafeInteger(row.released_slots + row.held_slots) ||
+              !Array.isArray(children) || children.length !== row.released_slots + row.held_slots ||
+              (row.expiry_reconciliation_eligible &&
+                (row.held_slots !== 1 || row.released_slots !== 0 || !row.slots_need_review))) throw new Error("Invalid hold summary");
+          let originalReleased = 0, originalHeld = 0, activeHeld = 0, resolvedHeld = 0;
+          let verifiedExpiryRecorded = false, reconciliationId = null;
+          const slotIds = new Set();
+          for (const child of children) {
+            if (!child || child.request_id !== row.request_id || !uuid(child.slot_id) ||
+                slotIds.has(child.slot_id) ||
+                !["held","released"].includes(child.disposition) ||
+                !timestampOrNull(child.verified_expiry_at) || !timestampOrNull(child.resolved_at) ||
+                !(child.resolution_request_id === null || uuid(child.resolution_request_id)) ||
+                (child.resolved_at === null) !== (child.resolution_request_id === null)) throw new Error("Invalid slot event");
+            slotIds.add(child.slot_id);
+            if (child.disposition === "released") {
+              if (child.verified_expiry_at !== null || child.resolved_at !== null) throw new Error("Invalid released event");
+              originalReleased++;
+            } else {
+              originalHeld++;
+              if (child.verified_expiry_at !== null) verifiedExpiryRecorded = true;
+              if (child.resolved_at === null) activeHeld++;
+              else {
+                if (child.verified_expiry_at === null || !row.expiry_reconciliation_eligible ||
+                    Date.parse(child.resolved_at) < Date.parse(child.verified_expiry_at) || reconciliationId !== null) {
+                  throw new Error("Invalid resolved hold");
+                }
+                resolvedHeld++;
+                reconciliationId = child.resolution_request_id;
+              }
+            }
+          }
+          if (originalReleased !== row.released_slots || originalHeld !== row.held_slots ||
+              activeHeld + resolvedHeld !== row.held_slots) throw new Error("Hold counts not confirmed");
+          const reconciliationState = resolvedHeld === 1 ? "resolved" :
+            row.expiry_reconciliation_eligible ? (verifiedExpiryRecorded ? "eligible_for_check" : "awaiting_expiry") :
+              row.slots_need_review ? "manual_review" : "not_applicable";
+          previous = row.request_id;
+          seen.add(row.submission_id);
+          checked.push({
+            requestId:row.request_id,submissionId:row.submission_id,reviewVersion:row.review_version,
+            removalReason:row.removal_reason,removedAt:row.removed_at,releasedSlots:row.released_slots,
+            heldSlots:row.held_slots,slotsNeedReview:row.slots_need_review,storageStatus:row.storage_status,
+            activeHeldSlots:activeHeld,resolvedHeldSlots:resolvedHeld,expiryReconciliationEligible:row.expiry_reconciliation_eligible,
+            verifiedExpiryRecorded,reconciliationState,reconciliationId,
+            cleanupAttemptStarted:row.storage_cleanup_started_at !== null,
+            notificationNeedsReview:row.notification_needs_review
+          });
+        }
+        const removals = checked.slice(0,pageSize);
+        const nextAfter = checked.length > pageSize ? removals.at(-1).requestId : null;
+        return res.status(200).json({success:true,requestId:requestId??null,after:after??null,removals,nextAfter});
+      } catch {
+        return res.status(503).json({success:false,error:"Removal journal unavailable. Do not infer completion."});
+      }
+    }
+
+    // GET ?action=submission-notification-status
+    // Read-only, authenticated, current review version only. The ledger may
+    // contain an older unresolved attempt, so prioritize it over the latest row.
+    if (req.query?.action === "submission-notification-status") {
+      res.setHeader("Cache-Control", "private, no-store");
+      if (req.method !== "GET") {
+        res.setHeader("Allow", "GET");
+        return res.status(405).json({success:false,error:"Method not allowed"});
+      }
+      if (process.env.VERCEL_ENV !== "production") {
+        return res.status(503).json({success:false,error:"Notification status unavailable in this environment"});
+      }
+      if (!validCertificateAdminSession(req)) {
+        return res.status(401).json({success:false,error:"Unauthorized"});
+      }
+      const host = req.headers?.host;
+      if (!["www.thehumanmosaic.art","thehumanmosaic.art"].includes(host) ||
+          (req.headers?.origin !== undefined && req.headers.origin !== "https://" + host)) {
+        return res.status(403).json({success:false,error:"Invalid origin"});
+      }
+      const id = req.query.submissionId;
+      const rawVersion = req.query.expectedReviewVersion;
+      if (Object.keys(req.query).some(k => !["action","submissionId","expectedReviewVersion"].includes(k)) ||
+          typeof id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(id) ||
+          typeof rawVersion !== "string" || !/^(0|[1-9][0-9]{0,9})$/.test(rawVersion) ||
+          Number(rawVersion) >= 2147483647) {
+        return res.status(400).json({success:false,error:"Invalid notification status request"});
+      }
+      const version = Number(rawVersion);
+      try {
+        const supabase = getSupabaseAdmin();
+        const getCurrent = () => supabase.from("submissions")
+          .select("submission_id,review_version,approval_status").eq("submission_id",id).maybeSingle();
+        const current = await getCurrent();
+        if (current.error) throw new Error("Read unavailable");
+        if (!current.data || current.data.submission_id !== id || current.data.review_version !== version ||
+            !["pending","approved","rejected"].includes(current.data.approval_status)) {
+          return res.status(409).json({success:false,error:"Submission changed. Refresh and review."});
+        }
+        const kinds = current.data.approval_status === "pending"
+          ? ["submitted","replacement_submitted"] : [current.data.approval_status];
+        const events = () => supabase.from("submission_notification_events")
+          .select("event_id,submission_id,review_version,kind,state,created_at")
+          .eq("submission_id",id).eq("review_version",version).in("kind",kinds)
+          .order("created_at",{ascending:false}).order("event_id",{ascending:false});
+        const unresolved = await events().in("state",["sending","uncertain"]).limit(1).maybeSingle();
+        if (unresolved.error) throw new Error("Read unavailable");
+        const selected = unresolved.data ? unresolved : await events().limit(1).maybeSingle();
+        if (selected.error) throw new Error("Read unavailable");
+        // Do not surface a ledger snapshot for a review that changed during the read.
+        const final = await getCurrent();
+        if (final.error) throw new Error("Read unavailable");
+        if (!final.data || final.data.submission_id !== id || final.data.review_version !== version ||
+            final.data.approval_status !== current.data.approval_status) {
+          return res.status(409).json({success:false,error:"Submission changed. Refresh and review."});
+        }
+        const e = selected.data;
+        if (e !== null && (!e || e.submission_id !== id || e.review_version !== version ||
+            typeof e.event_id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(e.event_id) ||
+            !kinds.includes(e.kind) || !["sending","uncertain","accepted","failed"].includes(e.state))) {
+          throw new Error("Unexpected ledger data");
+        }
+        return res.status(200).json({success:true,submissionId:id,reviewVersion:version,
+          event:e === null ? null : {event_id:e.event_id,kind:e.kind,state:e.state}});
+      } catch {
+        return res.status(503).json({success:false,error:"Notification status not confirmed"});
+      }
+    }
+
     // Retired Manual Entry endpoints: return 410 without any database access.
     const disabledManualActions = new Set([
       "manual-gallery-v2-check",
@@ -2001,9 +2520,8 @@ if (req.query?.action === "impact-donations") {
       req.method === "GET" &&
       req.query?.action === "submissions"
     ) {
-      const token = getAdminTokenFromRequest(req);
-
-      if (!verifyAdminToken(token)) {
+      res.setHeader("Cache-Control", "private, no-store");
+      if (!validCertificateAdminSession(req)) {
         return res.status(401).json({
           success: false,
           error: "Unauthorized",
@@ -2032,7 +2550,7 @@ if (req.query?.action === "impact-donations") {
       let query = supabase
         .from("submissions")
         .select(
-          "submission_id, full_name, room, slot_code, image_file_name, approval_status, created_at, note, moderation_status, moderation_reason, note_flagged, image_moderation_status, image_moderation_reason, image_flagged"
+          "submission_id, full_name, room, slot_code, image_file_name, approval_status, created_at, note, moderation_status, moderation_reason, note_flagged, image_moderation_status, image_moderation_reason, image_flagged, review_version, review_rejection_reason, approved_at"
         )
         .eq("approval_status", status)
         .order("created_at", { ascending: false })

@@ -1,2 +1,3 @@
 # Database changes are versioned for controlled manual rollout only.
 /database/checkout-centralization/
+/database/certificate-hardening/
