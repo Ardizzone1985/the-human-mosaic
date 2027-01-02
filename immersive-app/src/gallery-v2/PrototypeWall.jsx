@@ -1,5 +1,6 @@
 import GallerySlot from "./GallerySlot";
 import { getSubmissionImageUrl } from "./galleryDataSource";
+import { gallerySlotPresentation, uniqueBySlotCode } from "./slotPresentation.js";
 
 const ROWS = 60;
 const COLUMNS = 10;
@@ -11,6 +12,7 @@ export default function PrototypeWall({
   mappedSlots = [],  
   sectionSubmissions = [],
 }) {
+  const submissionLookup = uniqueBySlotCode(sectionSubmissions);
   const sectionStartIndex = (sectionNumber - 1) * SLOTS_PER_SECTION;
 
   const mappedSlotsForSection = mappedSlots.filter(
@@ -72,12 +74,9 @@ const slotsInSection = Math.min(
       mappedSlot.galleryPosition?.column === slot.column
   );        
 
-        const approvedSubmission = realSlot
-  ? sectionSubmissions.find(
-      (submission) =>
-        submission.slot_code === realSlot.slot_code
-    )
-  : null;
+        const { submission: approvedSubmission } = gallerySlotPresentation(
+          realSlot, submissionLookup.get(realSlot?.slot_code), realSlot?.slot_code
+        );
 
         const approvedImageUrl = approvedSubmission?.image_file_name
   ? getSubmissionImageUrl(approvedSubmission.image_file_name)

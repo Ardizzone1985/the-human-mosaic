@@ -972,56 +972,9 @@ if (
   );
 }
 
-    /*
- * L'email dedicata viene inviata soltanto dopo la conferma
- * definitiva del backend replacement.
- *
- * Un eventuale errore email non deve trasformare un replacement
- * già completato in un falso errore di submission.
- */
-if (isReplacement) {
-  try {
-    const emailResponse = await fetch(
-      "https://www.thehumanmosaic.art/api/send-email",
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-        },
-        body: JSON.stringify({
-          type: "replacement_submitted",
-          submissionId:
-            submissionResult.submissionId,
-          fullName,
-          email,
-          country,
-          room: selectedRoom,
-          wall: selectedWall,
-          section: selectedSection,
-          spot: selectedSpot,
-        }),
-      }
-    );
-
-    const emailResult = await emailResponse
-      .json()
-      .catch(() => ({}));
-
-    if (!emailResponse.ok) {
-      console.error(
-        "Replacement confirmation email error:",
-        emailResult
-      );
-}
-      
-    
-  } catch (emailError) {
-    console.error(
-      "Replacement confirmation email request error:",
-      emailError
-    );
-  }
-}
+    // The authenticated backend now sends both receipt types.
+    // The UI never calls a public email endpoint or supplies recipient data.
+    // A missing receipt is not a failed submission.
 
     // Keep an unrelated checkout when finishing a recovered purchase or
     // replacing a rejected memory. Only the exact submitted attempt is cleared.

@@ -1,6 +1,7 @@
 import { Text, useTexture } from "@react-three/drei";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { supabase } from "../supabaseClient.js";
+import { gallerySlotPresentation, uniqueBySlotCode } from "./slotPresentation.js";
 
 function GallerySlotPhoto({ imageUrl }) {
   const texture = useTexture(imageUrl);
@@ -32,15 +33,50 @@ export default function GalleryPhotoGrid3D({
 
   // Keep fetched records tied to the exact room/section/view/wall.
   // This prevents a previous View from appearing while the next View loads.
-  const scope = `${room}|${wall}|${sectionNumber}|${viewNumber}`;
+  const [refreshRevision, setRefreshRevision] = useState(0);
+  const scope = `${room}|${wall}|${sectionNumber}|${viewNumber}|${refreshRevision}`;
+  const activeScope = useRef(scope);
+  const photoInteraction = useRef(0);
+  activeScope.current = scope;
+
+  useEffect(() => {
+    const refresh = () => setRefreshRevision(value => value + 1);
+    window.addEventListener("focus", refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      photoInteraction.current += 1;
+    };
+  }, []);
+  useEffect(() => () => { photoInteraction.current += 1; }, [scope]);
   const [submissionResult, setSubmissionResult] = useState({ scope: null, data: [] });
   const [slotResult, setSlotResult] = useState({ scope: null, data: [], error: null });
   const submissions = submissionResult.scope === scope ? submissionResult.data : [];
   const slots = slotResult.scope === scope ? slotResult.data : [];
   const slotsLoaded = slotResult.scope === scope;
   const slotsError = slotsLoaded ? slotResult.error : null;
-  const slotLookup = new Map(slots.map((slot) => [slot.slot_code, slot]));
-  const submissionLookup = new Map(submissions.map((item) => [item.slot_code, item]));
+  const slotLookup = uniqueBySlotCode(slots);
+  const submissionLookup = uniqueBySlotCode(submissions);
+
+  async function selectCurrentPhoto(submission, slotCode) {
+    const interaction = ++photoInteraction.current;
+    try {
+      const { data, error } = await supabase.from("slots")
+        .select("slot_code, status, submission_id")
+        .eq("slot_code", slotCode)
+        .maybeSingle();
+      if (activeScope.current !== scope || interaction !== photoInteraction.current) return;
+      if (error || !gallerySlotPresentation(data, submission, slotCode).submission) {
+        setRefreshRevision(value => value + 1);
+        return;
+      }
+    } catch {
+      if (activeScope.current === scope && interaction === photoInteraction.current) {
+        setRefreshRevision(value => value + 1);
+      }
+      return;
+    }
+    onPhotoSelect?.(submission);
+  }
 
 useEffect(() => {
   let cancelled = false;
@@ -151,7 +187,7 @@ if (submissionIds.length > 0) {
   return () => {
     cancelled = true;
   };
-}, [room, wall, sectionNumber, viewNumber]);
+}, [room, wall, sectionNumber, viewNumber, refreshRevision]);
 
   useEffect(() => {
   let cancelled = false;
@@ -165,7 +201,7 @@ if (submissionIds.length > 0) {
 
     const { data, error } = await supabase
       .from("slots")
-      .select("slot_code, status")
+      .select("slot_code, status, submission_id")
       .eq("room", room)
       .eq("wall", wallName)
       .eq("section_number", sectionNumber)
@@ -198,7 +234,7 @@ if (submissionIds.length > 0) {
   return () => {
     cancelled = true;
   };
-}, [room, wall, sectionNumber, viewNumber]);
+}, [room, wall, sectionNumber, viewNumber, refreshRevision]);
 
   return (
   <>
@@ -235,10 +271,9 @@ const slotNumber =
     const expectedSlotCode =
   `${room}-S${sectionNumber}-V${viewNumber}-${wall.charAt(0)}-R${row + 1}-C${column + 1}`;
 
-const submission = submissionLookup.get(expectedSlotCode);
 const slot = slotLookup.get(expectedSlotCode);
-const isMissing = !slot;
-const isUnavailable = isMissing || slot.status !== "available";
+const { submission, isMissing, isUnavailable, unavailableLabel } =
+  gallerySlotPresentation(slot, submissionLookup.get(expectedSlotCode), expectedSlotCode);
 
           return (
       <group
@@ -247,10 +282,13 @@ const isUnavailable = isMissing || slot.status !== "available";
   onClick={(event) => {
     event.stopPropagation();
 
-    if (submission && slot) {
-  onPhotoSelect?.(submission);
-  return;
-}
+    if (submission) {
+      selectCurrentPhoto(submission, expectedSlotCode);
+      return;
+    }
+
+    // Cancel an older in-flight photo click before handling a new position.
+    photoInteraction.current += 1;
 
     if (isUnavailable) {
   console.log(
@@ -323,7 +361,7 @@ console.log("Gallery V2 empty slot selected:", slotData);
       anchorX="center"
       anchorY="middle"
     >
-      {isMissing ? "NOT OPEN" : slot?.status === "reserved" ? "RESERVED" : "BOOKED"}
+      {unavailableLabel}
     </Text>
   )}
 </group>

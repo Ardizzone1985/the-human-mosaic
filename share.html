@@ -236,7 +236,7 @@
         <div class="qr-box">
           <img id="qrImage" alt="QR Code" style="width:128px; height:128px; background:white; border-radius:14px; padding:8px;">
           <div class="qr-text">
-            Scan to open this contribution inside the live gallery.
+            Scan to discover this contribution.
           </div>
         </div>
       </div>
@@ -245,11 +245,14 @@
         <button id="downloadBtn">Download Share Card</button>
 
 <button id="copyLinkBtn">
-  Copy Gallery Link
+  Copy Share Link
 </button>
 
 <a id="galleryBtn">
-  Open My Gallery Photo
+  Visit The Museum
+</a>
+<a id="verifyBtn">
+  Verify Contribution
 </a>
       </div>
     </div>
@@ -269,7 +272,9 @@
     const supabaseClient = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
     const params = new URLSearchParams(window.location.search);
-    const submissionId = params.get("id");
+    const ids = params.getAll("id");
+    const submissionId = ids.length === 1 ? ids[0].toLowerCase() : "";
+    const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
     const statusBox = document.getElementById("status");
     const content = document.getElementById("content");
@@ -279,53 +284,60 @@
     const copyLinkBtn = document.getElementById("copyLinkBtn");
     const downloadBtn = document.getElementById("downloadBtn");
     const galleryBtn = document.getElementById("galleryBtn");
+    const verifyBtn = document.getElementById("verifyBtn");
     const downloadCanvas = document.getElementById("downloadCanvas");
 
         let currentImageUrl = "";
     let currentRoom = "";
-    let galleryLink = "";
+    let shareLink = "";
 
    async function loadContribution() {
   try {
-    if (!submissionId) {
-      statusBox.textContent = "Missing contribution ID.";
+    if (!uuidPattern.test(submissionId)) {
+      statusBox.textContent = "Invalid contribution ID.";
       statusBox.classList.add("error");
       return;
     }
 
-    const { data, error } = await supabaseClient
-      .from("submissions")
-      .select("submission_id, image_file_name, room, approval_status")
-      .eq("submission_id", submissionId)
-      .eq("approval_status", "approved")
-      .maybeSingle();
+    const { data, error } = await supabaseClient.rpc("get_public_share_card", {
+      p_submission_id: submissionId
+    });
 
-    if (error) {
-      console.error("Supabase error:", error);
+    if (error || !Array.isArray(data)) {
       statusBox.textContent = "Error loading contribution.";
       statusBox.classList.add("error");
       return;
     }
-
-    if (!data) {
+    if (data.length !== 1) {
       statusBox.textContent = "Contribution not found or not approved yet.";
       statusBox.classList.add("error");
       return;
     }
+    const record = data[0];
+    const path = record?.image_file_name;
+    if (record?.submission_id !== submissionId
+        || !["Identity","Love","Creativity"].includes(record.room)
+        || typeof path !== "string" || !path.trim() || path.length > 500
+        || path.startsWith("/") || path.includes("\\") || path.split("/").includes("..")
+        || /[\p{Cc}]/u.test(path) || /^[a-z][a-z0-9+.-]*:/i.test(path)) {
+      throw new Error("Invalid share record");
+    }
 
-    const { data: imgData } = supabaseClient
-      .storage
-      .from(BUCKET)
-      .getPublicUrl(data.image_file_name);
-
-    currentImageUrl = imgData.publicUrl;
-    currentRoom = data.room || "Mosaic";
-    galleryLink = `https://thehumanmosaic.art/gallery.html?id=${encodeURIComponent(submissionId)}`;
+    const { data: imgData } = supabaseClient.storage.from(BUCKET).getPublicUrl(path);
+    const imageUrl = new URL(imgData.publicUrl);
+    const expectedOrigin = new URL(SUPABASE_URL).origin;
+    if (imageUrl.origin !== expectedOrigin ||
+        !imageUrl.pathname.startsWith("/storage/v1/object/public/images/")) {
+      throw new Error("Invalid contribution image URL");
+    }
+    currentImageUrl = imageUrl.href;
+    currentRoom = record.room;
+    shareLink = `https://thehumanmosaic.art/share.html?id=${encodeURIComponent(submissionId)}`;
 
     try {
-  qrImage.src = await QRCode.toDataURL(galleryLink, {
-    width: 180,
-    margin: 2,
+  qrImage.src = await QRCode.toDataURL(shareLink, {
+    width: 220,
+    margin: 4,
     color: {
       dark: "#000000",
       light: "#ffffff"
@@ -338,7 +350,8 @@
 
     photo.src = currentImageUrl;
     roomPill.textContent = `${currentRoom} Room`;
-    galleryBtn.href = galleryLink;
+    galleryBtn.href = "https://the-human-mosaic-immersive-app.vercel.app/";
+    verifyBtn.href = `https://thehumanmosaic.art/verify.html?id=${encodeURIComponent(submissionId)}`;
 
         statusBox.style.display = "none";
     content.style.display = "block";
@@ -493,12 +506,12 @@ ctx.fillText("thehumanmosaic.art", 540, 1295);
 
     copyLinkBtn.onclick = async () => {
   try {
-    await navigator.clipboard.writeText(galleryLink);
+    await navigator.clipboard.writeText(shareLink);
 
     copyLinkBtn.textContent = "Link Copied!";
 
     setTimeout(() => {
-      copyLinkBtn.textContent = "Copy Gallery Link";
+      copyLinkBtn.textContent = "Copy Share Link";
     }, 2000);
 
   } catch (err) {

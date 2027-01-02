@@ -3,13 +3,15 @@ export default function GallerySlot({
   realSlot,
   imageUrl,
 }) {
+  const withdrawn = realSlot?.status === "withdrawn";
+  const visibleImage = withdrawn ? null : imageUrl;
   return (
     <div
       style={{
         width: "48px",
         height: "48px",
-        background: realSlot ? "#f7f5ef" : "#d9d9d9",
-        border: imageUrl
+        background: withdrawn ? "#aaa49a" : realSlot ? "#f7f5ef" : "#d9d9d9",
+        border: visibleImage
   ? "2px solid #b89b5e"
   : realSlot
     ? "1px solid #b89b5e"
@@ -21,14 +23,14 @@ export default function GallerySlot({
         fontSize: "10px",
         boxSizing: "border-box",
         overflow: "hidden",
-        boxShadow: imageUrl
+        boxShadow: visibleImage
   ? "0 1px 4px rgba(0, 0, 0, 0.35)"
   : "none",
       }}
     >
-      {imageUrl ? (
+      {visibleImage ? (
         <img
-          src={imageUrl}
+          src={visibleImage}
           alt={realSlot?.slot_code ?? slot.galleryKey}
           style={{
             width: "100%",
@@ -37,6 +39,8 @@ export default function GallerySlot({
             display: "block",
           }}
         />
+      ) : withdrawn ? (
+        <span title="Unavailable position" style={{ fontSize: "8px", color: "#fff" }}>UNAVAIL.</span>
       ) : realSlot ? (
   ""
 ) : (

@@ -371,13 +371,14 @@
     function renderInfo(record) {
       const grid = document.createElement('div');
       grid.className = 'grid';
+      const position = verifiedPosition(record);
       const fields = [
         ['Certificate ID', record.certificate_id],
         ['Verification Status', 'Valid'],
         ['Room', record.room],
         ['Wall', record.wall],
-        ['Section', record.section_number],
-        ['View', record.view_number],
+        ['Section', position.section],
+        ...(position.layout === 'legacy' ? [['View', position.view]] : []),
         ['Row', record.row_number],
         ['Column', record.col_number],
         ['Slot Code', record.slot_code]
@@ -397,15 +398,50 @@
       resultArea.append(grid);
     }
 
+    function verifiedPosition(record) {
+      if (!record || typeof record.slot_code !== 'string' || !record.slot_code
+          || !['Identity', 'Love', 'Creativity'].includes(record.room)
+          || !['Front Wall', 'Left Wall', 'Right Wall'].includes(record.wall)
+          || !Number.isSafeInteger(record.row_number) || record.row_number < 1
+          || !Number.isSafeInteger(record.col_number) || record.col_number < 1) {
+        return null;
+      }
+
+      // V2 sections carry the wall prefix in their code; they do not have a
+      // legacy numeric Section/View pair. Never manufacture that pair.
+      const match = /^(Identity|Love|Creativity)-([FLR][1-9][0-9]*)-R([1-9][0-9]*)-C([1-9][0-9]*)$/.exec(record.slot_code);
+      if (match) {
+        const wallPrefix = {
+          'Front Wall': 'F',
+          'Left Wall': 'L',
+          'Right Wall': 'R'
+        }[record.wall];
+
+        if (match[1] !== record.room || match[2][0] !== wallPrefix
+            || match[3] !== String(record.row_number)
+            || match[4] !== String(record.col_number)) {
+          return null;
+        }
+        return { layout: 'v2', section: match[2] };
+      }
+
+      // Keep the legacy validation and display for previously issued QR codes.
+      if (!Number.isInteger(record.section_number) || record.section_number < 1
+          || !Number.isInteger(record.view_number) || record.view_number < 1
+          || record.col_number > 10) {
+        return null;
+      }
+      return {
+        layout: 'legacy',
+        section: record.section_number,
+        view: record.view_number
+      };
+    }
+
     function validRecord(record) {
-      return record && record.certificate_id === certificateId
+      return !!record && record.certificate_id === certificateId
         && record.verification_status === 'valid'
-        && ['Identity', 'Love', 'Creativity'].includes(record.room)
-        && ['Front Wall', 'Left Wall', 'Right Wall'].includes(record.wall)
-        && ['section_number', 'view_number', 'row_number', 'col_number']
-          .every(key => Number.isInteger(record[key]) && record[key] > 0)
-        && record.col_number <= 10
-        && typeof record.slot_code === 'string' && record.slot_code.length > 0;
+        && verifiedPosition(record) !== null;
     }
 
     async function verifyCertificate() {
